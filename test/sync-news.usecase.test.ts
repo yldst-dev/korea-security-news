@@ -320,3 +320,83 @@ test('SyncNewsUseCase skips stale feed items and stale extracted articles outsid
     repo.close();
   }
 });
+
+test('executeNow waits for an in-flight scheduled tick instead of skipping with skippedBusy', async () => {
+  const repo = new SqliteNewsRepository(':memory:');
+  let releaseScheduledFetch!: () => void;
+  let fetchCalls = 0;
+
+  const fetcher: SourceFetcher = {
+    canHandle: () => true,
+    fetch: async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseScheduledFetch = resolve;
+        });
+      }
+      return {
+        items: [],
+        etag: null,
+        lastModified: null,
+        notModified: false,
+      };
+    },
+  };
+
+  const extractor: BodyExtractor = {
+    extract: async (item) => ({
+      canonicalUrl: item.url,
+      title: item.title,
+      body: item.snippet,
+    }),
+  };
+
+  const analyzer: LlmAnalyzer = {
+    healthCheck: async () => ({ ok: true, oauth: true }),
+    analyze: async (): Promise<SecurityAnalysis> => {
+      throw new Error('Unexpected analyze call');
+    },
+  };
+
+  const notifier: Notifier = {
+    publishIncident: async () => ({ messageId: 1 }),
+    sendOperationalAlert: async () => {},
+  };
+
+  const useCase = new SyncNewsUseCase({
+    repository: repo,
+    fetchers: [fetcher],
+    bodyExtractor: extractor,
+    llmAnalyzer: analyzer,
+    notifier,
+    logger: silentLogger,
+    options: { sources: [krPressSource] },
+  });
+
+  try {
+    const progressEvents: string[] = [];
+    const scheduledPromise = useCase.executeTick(0);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(useCase.isBusy(), true);
+
+    const skippedScheduled = await useCase.executeTick(1);
+    assert.equal(skippedScheduled.skippedBusy, true);
+
+    const manualPromise = useCase.executeNow(['boannews-rss'], (msg) => progressEvents.push(msg));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      progressEvents.some((m) => m.includes('기다리는 중')),
+      true,
+    );
+
+    releaseScheduledFetch();
+    const [scheduledStats, manualStats] = await Promise.all([scheduledPromise, manualPromise]);
+    assert.equal(scheduledStats.sourcesPolled, 1);
+    assert.equal(manualStats.skippedBusy, undefined);
+    assert.equal(manualStats.sourcesPolled, 1);
+    assert.equal(fetchCalls, 2);
+  } finally {
+    repo.close();
+  }
+});

@@ -77,6 +77,8 @@ export class SyncNewsUseCase {
   private readonly options: Required<SyncNewsOptions>;
   private authAlertSent = false;
   private running = false;
+  private activeRun: Promise<void> | null = null;
+  private manualQueue: Promise<void> = Promise.resolve();
 
   constructor(deps: {
     repository: NewsRepository;
@@ -115,7 +117,24 @@ export class SyncNewsUseCase {
     sourceIds?: readonly string[],
     onProgress?: (statusText: string) => void,
   ): Promise<SyncTickStats> {
-    return this.executeTick(0, sourceIds, onProgress);
+    let resolveTurn!: () => void;
+    const prevManual = this.manualQueue;
+    this.manualQueue = new Promise<void>((resolve) => {
+      resolveTurn = resolve;
+    });
+
+    try {
+      await prevManual;
+
+      while (this.activeRun) {
+        onProgress?.('진행 중인 수집 작업이 마무리되기를 기다리는 중입니다...');
+        await this.activeRun;
+      }
+
+      return await this.runLocked(0, sourceIds, onProgress);
+    } finally {
+      resolveTurn();
+    }
   }
 
   async executeTick(
@@ -138,11 +157,26 @@ export class SyncNewsUseCase {
       };
     }
 
+    return this.runLocked(tickNumber, explicitSourceIds, onProgress);
+  }
+
+  private async runLocked(
+    tickNumber: number,
+    explicitSourceIds?: readonly string[],
+    onProgress?: (statusText: string) => void,
+  ): Promise<SyncTickStats> {
     this.running = true;
+    let finishActive!: () => void;
+    this.activeRun = new Promise<void>((resolve) => {
+      finishActive = resolve;
+    });
+
     try {
       return await this.runTickInternal(tickNumber, explicitSourceIds, onProgress);
     } finally {
       this.running = false;
+      this.activeRun = null;
+      finishActive();
     }
   }
 
@@ -342,7 +376,10 @@ export class SyncNewsUseCase {
       }
     });
 
-    const pending = this.repository.getPendingArticles(this.options.maxAnalyzePerTick);
+    const pending = this.repository.getPendingArticles(
+      this.options.maxAnalyzePerTick,
+      explicitSourceIds,
+    );
     let articlesAnalyzed = 0;
     let messagesSent = 0;
     let heldUnverified = 0;

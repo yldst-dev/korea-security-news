@@ -498,13 +498,18 @@ export class AdminAgentUseCase {
         return { error: `Unknown sourceIds: ${invalid.join(', ')}` };
       }
       const stats = await this.syncNewsUseCase.executeNow(requested, onSubProgress);
-      const recent = this.repository.listRecentIncidents(5).map((i) => ({
+      const recent = this.repository.listRecentIncidents(10).map((i) => ({
         id: i.id,
         headline: i.headline,
+        summaryLines: i.summaryLines,
         severity: i.severity,
         region: i.region,
         category: i.category,
+        verification: i.verification,
+        primaryCve: i.primaryCve,
         dispatchState: i.dispatchState,
+        firstSeenAt: i.firstSeenAt,
+        sourceUrls: i.sourceUrls.slice(0, 3),
       }));
       return { stats, latestIncidents: recent };
     }

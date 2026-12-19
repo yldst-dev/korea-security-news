@@ -287,18 +287,34 @@ export class SqliteNewsRepository implements NewsRepository {
       .run(status, articleId);
   }
 
-  getPendingArticles(limit: number): PendingArticleRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, source_id, source_name, source_tier, source_region,
-                canonical_url, title, normalized_title, body_text,
-                content_hash, published_at, extracted_cves_json, tokens_json
-         FROM raw_articles
-         WHERE status = 'pending'
-         ORDER BY fetched_at ASC
-         LIMIT ?`,
-      )
-      .all(limit) as unknown as PendingArticleRow[];
+  getPendingArticles(limit: number, sourceIds?: readonly string[]): PendingArticleRecord[] {
+    let rows: PendingArticleRow[];
+    if (sourceIds && sourceIds.length > 0) {
+      const placeholders = sourceIds.map(() => '?').join(', ');
+      rows = this.db
+        .prepare(
+          `SELECT id, source_id, source_name, source_tier, source_region,
+                  canonical_url, title, normalized_title, body_text,
+                  content_hash, published_at, extracted_cves_json, tokens_json
+           FROM raw_articles
+           WHERE status = 'pending' AND source_id IN (${placeholders})
+           ORDER BY fetched_at ASC
+           LIMIT ?`,
+        )
+        .all(...sourceIds, limit) as unknown as PendingArticleRow[];
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT id, source_id, source_name, source_tier, source_region,
+                  canonical_url, title, normalized_title, body_text,
+                  content_hash, published_at, extracted_cves_json, tokens_json
+           FROM raw_articles
+           WHERE status = 'pending'
+           ORDER BY fetched_at ASC
+           LIMIT ?`,
+        )
+        .all(limit) as unknown as PendingArticleRow[];
+    }
 
     return rows.map((row) => ({
       id: row.id,

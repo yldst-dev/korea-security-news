@@ -74,7 +74,7 @@ export interface NewsRepository {
   hasContentHash(contentHash: string, withinHours: number): boolean;
   insertArticle(article: ExtractedArticle, status: ArticleStatus): number;
   updateArticleStatus(articleId: number, status: ArticleStatus): void;
-  getPendingArticles(limit: number): PendingArticleRecord[];
+  getPendingArticles(limit: number, sourceIds?: readonly string[]): PendingArticleRecord[];
   findRecentIncidentByCve(cve: string, withinDays: number): StoredIncident | null;
   findRecentIncidentCandidates(tokens: readonly string[], withinHours: number, limit: number): StoredIncident[];
   createIncident(
