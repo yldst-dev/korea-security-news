@@ -175,6 +175,7 @@ export class TelegramNotifier implements Notifier {
         body: JSON.stringify({
           chat_id: this.alertChatId,
           text: message,
+          link_preview_options: { is_disabled: true },
           disable_notification: false,
         }),
         signal: AbortSignal.timeout(10_000),

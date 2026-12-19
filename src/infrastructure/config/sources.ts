@@ -234,6 +234,7 @@ export const DEFAULT_SOURCES: readonly SourceConfig[] = [
     tier: 'darkweb',
     region: 'KR',
     url: 'https://api.ransomware.live/v2/countryvictims/KR',
+    fallbackUrl: 'https://api.ransomware.live/v2/recentvictims',
     pollEveryTicks: 6,
     keywordFilterRequired: false,
     fetchBody: false,

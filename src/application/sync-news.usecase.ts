@@ -25,6 +25,36 @@ import {
   shouldSendFollowUp,
 } from './dedup-policy.js';
 
+const SOURCE_ALERT_THRESHOLD = 5;
+const SOURCE_ALERT_COOLDOWN_MS = 24 * 3600 * 1000;
+
+function computeSourceCooldownMs(failCount: number): number {
+  if (failCount <= 1) {
+    return 0;
+  }
+  if (failCount === 2) {
+    return 30 * 60 * 1000;
+  }
+  if (failCount === 3) {
+    return 60 * 60 * 1000;
+  }
+  if (failCount === 4) {
+    return 3 * 60 * 60 * 1000;
+  }
+  return 6 * 60 * 60 * 1000;
+}
+
+function shouldSendSourceAlert(failCount: number, lastAlertedAt: string | null | undefined, nowMs: number): boolean {
+  if (failCount < SOURCE_ALERT_THRESHOLD) {
+    return false;
+  }
+  if (!lastAlertedAt) {
+    return true;
+  }
+  const prevMs = Date.parse(lastAlertedAt);
+  return Number.isNaN(prevMs) || nowMs - prevMs >= SOURCE_ALERT_COOLDOWN_MS;
+}
+
 export interface SyncNewsOptions {
   readonly sources: readonly SourceConfig[];
   readonly maxAnalyzePerTick?: number;
@@ -34,6 +64,7 @@ export interface SyncNewsOptions {
   readonly minSeverityKr?: number;
   readonly minSeverityGlobal?: number;
   readonly dryRun?: boolean;
+  readonly disableSourceCooldown?: boolean;
 }
 
 export interface SyncTickStats {
@@ -107,6 +138,7 @@ export class SyncNewsUseCase {
       minSeverityKr: deps.options.minSeverityKr ?? 5,
       minSeverityGlobal: deps.options.minSeverityGlobal ?? 7,
       dryRun: deps.options.dryRun ?? false,
+      disableSourceCooldown: deps.options.disableSourceCooldown ?? false,
     };
   }
 
@@ -208,16 +240,36 @@ export class SyncNewsUseCase {
       }
 
       const prevState = this.repository.getSourceState(source.id);
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const isForcedManual = Boolean(explicitSourceIds && explicitSourceIds.length > 0);
+
+      if (
+        !isForcedManual &&
+        !this.options.disableSourceCooldown &&
+        prevState?.cooldownUntil &&
+        Date.parse(prevState.cooldownUntil) > nowMs
+      ) {
+        completedSources += 1;
+        return;
+      }
 
       try {
         const result = await fetcher.fetch(source, prevState);
+        const keepAlertedAt =
+          prevState?.lastAlertedAt &&
+          nowMs - Date.parse(prevState.lastAlertedAt) < SOURCE_ALERT_COOLDOWN_MS
+            ? prevState.lastAlertedAt
+            : null;
         this.repository.upsertSourceState({
           sourceId: source.id,
           etag: result.etag ?? prevState?.etag ?? null,
           lastModified: result.lastModified ?? prevState?.lastModified ?? null,
           lastPolledAt: nowIso,
           failCount: 0,
+          cooldownUntil: null,
+          lastError: null,
+          lastAlertedAt: keepAlertedAt,
         });
 
         if (result.notModified) {
@@ -352,21 +404,35 @@ export class SyncNewsUseCase {
         }
       } catch (err) {
         const failCount = (prevState?.failCount ?? 0) + 1;
+        const errorText = (err instanceof Error ? err.message : String(err)).slice(0, 160);
+        const cooldownMs = this.options.disableSourceCooldown
+          ? 0
+          : computeSourceCooldownMs(failCount);
+        const cooldownUntil = cooldownMs > 0 ? new Date(nowMs + cooldownMs).toISOString() : null;
+        const canAlert =
+          !this.options.dryRun &&
+          shouldSendSourceAlert(failCount, prevState?.lastAlertedAt, nowMs);
+
         this.repository.upsertSourceState({
           sourceId: source.id,
           etag: prevState?.etag ?? null,
           lastModified: prevState?.lastModified ?? null,
           lastPolledAt: nowIso,
           failCount,
+          cooldownUntil,
+          lastError: errorText,
+          lastAlertedAt: canAlert ? nowIso : (prevState?.lastAlertedAt ?? null),
         });
         this.logger.error('Source fetch failed', {
           sourceId: source.id,
           failCount,
-          error: err instanceof Error ? err.message : String(err),
+          cooldownUntil,
+          error: errorText,
         });
-        if (failCount === 3 && !this.options.dryRun) {
+        if (canAlert) {
+          const cooldownHours = Math.max(1, Math.round(cooldownMs / 3600000));
           await this.safeAlert(
-            `[수집 장애] ${source.name} (${source.id}) 출처가 3회 연속 실패했습니다.`,
+            `[수집 점검] ${source.name} (${source.id}) 출처가 ${failCount}회 연속 실패했습니다 (원인: ${errorText}). ${cooldownHours}시간 간격으로 자동 재시도하며 복구 시 자동 정상화됩니다.`,
           );
         }
       } finally {

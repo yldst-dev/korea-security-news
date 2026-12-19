@@ -52,9 +52,11 @@ async function fetchEpssScore(cve: string): Promise<string | null> {
 
 export class JsonFeedSourceFetcher implements SourceFetcher {
   private readonly maxArticleAgeHours: number;
+  private readonly fetchFn: typeof fetch | undefined;
 
-  constructor(maxArticleAgeHours: number = 24) {
+  constructor(maxArticleAgeHours: number = 24, fetchFn?: typeof fetch) {
     this.maxArticleAgeHours = maxArticleAgeHours;
+    this.fetchFn = fetchFn;
   }
 
   canHandle(source: SourceConfig): boolean {
@@ -62,11 +64,26 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
   }
 
   async fetch(source: SourceConfig, state: SourceSyncState | null): Promise<FetchResult> {
-    const res = await safeFetchText(source.url, {
-      etag: state?.etag ?? null,
-      lastModified: state?.lastModified ?? null,
-      accept: 'application/json',
-    });
+    let res;
+    let usedFallback = false;
+
+    try {
+      res = await safeFetchText(source.url, {
+        etag: state?.etag ?? null,
+        lastModified: state?.lastModified ?? null,
+        accept: 'application/json',
+        ...(this.fetchFn ? { fetchFn: this.fetchFn, retryDelayMs: 10 } : {}),
+      });
+    } catch (primaryErr) {
+      if (!source.fallbackUrl) {
+        throw primaryErr;
+      }
+      res = await safeFetchText(source.fallbackUrl, {
+        accept: 'application/json',
+        ...(this.fetchFn ? { fetchFn: this.fetchFn, retryDelayMs: 10 } : {}),
+      });
+      usedFallback = true;
+    }
 
     if (res.notModified) {
       return {
@@ -128,8 +145,14 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
 
     const entries = JSON.parse(res.text) as RansomwareVictimEntry[];
     const items: RawFeedItem[] = [];
+    const filteredEntries = (Array.isArray(entries) ? entries : []).filter((entry) => {
+      if (!usedFallback) {
+        return true;
+      }
+      return (entry.country ?? '').trim().toUpperCase() === 'KR';
+    });
 
-    for (const entry of (Array.isArray(entries) ? entries : []).slice(0, 20)) {
+    for (const entry of filteredEntries.slice(0, 20)) {
       const victim = (entry.victim ?? entry.post_title ?? '').trim();
       const group = (entry.group ?? entry.group_name ?? 'unknown').trim();
       const discoveredRaw = entry.discovered ?? entry.published ?? '';

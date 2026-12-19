@@ -16,6 +16,7 @@ export interface SourceConfig {
   readonly tier: SourceTier;
   readonly region: SourceRegion;
   readonly url: string;
+  readonly fallbackUrl?: string;
   readonly pollEveryTicks: number;
   readonly keywordFilterRequired: boolean;
   readonly fetchBody: boolean;
@@ -125,6 +126,9 @@ export interface SourceSyncState {
   readonly lastModified: string | null;
   readonly lastPolledAt: string | null;
   readonly failCount: number;
+  readonly cooldownUntil?: string | null;
+  readonly lastError?: string | null;
+  readonly lastAlertedAt?: string | null;
 }
 
 export interface PendingArticleRecord {

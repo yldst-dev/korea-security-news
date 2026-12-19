@@ -317,7 +317,7 @@ export class AdminAgentUseCase {
         `- 크롤러 상태: ${this.syncNewsUseCase.isBusy() ? '수집 진행 중' : '대기 중'}`,
         `- 분석 대기 기사: ${pendingCount}건 / 최근 1시간 발송: ${sentLastHour}건`,
         `- 미확인 다크웹 보류: ${heldCount}건`,
-        `- 오류 발생 출처: ${failing.length}개${failing.length > 0 ? ` (${failing.map((f) => `${f.sourceId}:${f.failCount}`).join(', ')})` : ''}`,
+        `- 오류 발생 출처: ${failing.length}개${failing.length > 0 ? ` (${failing.map((f) => `${f.sourceId}:${f.failCount}회${f.lastError ? `/${f.lastError.slice(0, 40)}` : ''}`).join(', ')})` : ''}`,
         `- 메모리 크기: USER.md ${snap.user.length}자 / MEMORY.md ${snap.memory.length}자`,
       ];
       return lines.join('\n');
@@ -588,6 +588,8 @@ export class AdminAgentUseCase {
             pollEveryMinutes: s.pollEveryTicks * 5,
             lastPolledAt: st?.lastPolledAt ?? null,
             failCount: st?.failCount ?? 0,
+            cooldownUntil: st?.cooldownUntil ?? null,
+            lastError: st?.lastError ?? null,
           };
         }),
       };

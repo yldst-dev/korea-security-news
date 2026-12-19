@@ -2,13 +2,18 @@ const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_RETRIES = 2;
+const BASE_RETRY_DELAY_MS = 1200;
 
 export interface SafeFetchOptions {
   readonly etag?: string | null;
   readonly lastModified?: string | null;
   readonly timeoutMs?: number;
   readonly accept?: string;
+  readonly retries?: number;
+  readonly retryDelayMs?: number;
+  readonly fetchFn?: typeof fetch;
 }
 
 export interface SafeFetchResponse {
@@ -97,11 +102,33 @@ function decodeBytes(bytes: Uint8Array, contentType: string): string {
   }
 }
 
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function parseRetryAfterMs(headerVal: string | null, fallbackMs: number): number {
+  if (!headerVal) {
+    return fallbackMs;
+  }
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(seconds * 1000, 10_000);
+  }
+  return fallbackMs;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function safeFetchText(
   rawUrl: string,
   options: SafeFetchOptions = {},
 ): Promise<SafeFetchResponse> {
   const parsed = assertSafeExternalUrl(rawUrl);
+  const fetchFn = options.fetchFn ?? fetch;
+  const maxRetries = options.retries ?? DEFAULT_RETRIES;
+  const baseDelayMs = options.retryDelayMs ?? BASE_RETRY_DELAY_MS;
 
   const headers: Record<string, string> = {
     'User-Agent': DEFAULT_USER_AGENT,
@@ -116,56 +143,85 @@ export async function safeFetchText(
     headers['If-Modified-Since'] = options.lastModified;
   }
 
-  const response = await fetch(parsed.toString(), {
-    method: 'GET',
-    headers,
-    redirect: 'follow',
-    signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-  });
+  let lastError: Error | null = null;
 
-  if (response.url) {
-    assertSafeExternalUrl(response.url);
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const response = await fetchFn(parsed.toString(), {
+        method: 'GET',
+        headers,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      });
+
+      if (response.url) {
+        assertSafeExternalUrl(response.url);
+      }
+
+      const etag = response.headers.get('etag');
+      const lastModified = response.headers.get('last-modified');
+      const contentType = response.headers.get('content-type') ?? '';
+
+      if (response.status === 304) {
+        return {
+          status: 304,
+          notModified: true,
+          finalUrl: response.url || parsed.toString(),
+          text: '',
+          etag,
+          lastModified,
+          contentType,
+        };
+      }
+
+      if (!response.ok) {
+        const err = new Error(`HTTP ${response.status} for ${parsed.hostname}`);
+        if (attempt < maxRetries && isRetryableStatus(response.status)) {
+          lastError = err;
+          const waitMs = parseRetryAfterMs(
+            response.headers.get('retry-after'),
+            baseDelayMs * (attempt + 1),
+          );
+          await sleep(waitMs);
+          continue;
+        }
+        throw err;
+      }
+
+      const contentLength = Number(response.headers.get('content-length') ?? '0');
+      if (contentLength > MAX_RESPONSE_BYTES) {
+        throw new Error(`Response exceeded size limit for ${parsed.hostname}`);
+      }
+
+      const arrayBuffer = await response.arrayBuffer();
+      if (arrayBuffer.byteLength > MAX_RESPONSE_BYTES) {
+        throw new Error(`Response body exceeded size limit for ${parsed.hostname}`);
+      }
+
+      const text = decodeBytes(new Uint8Array(arrayBuffer), contentType);
+
+      return {
+        status: response.status,
+        notModified: false,
+        finalUrl: response.url || parsed.toString(),
+        text,
+        etag,
+        lastModified,
+        contentType,
+      };
+    } catch (err) {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      if (normalized.message.startsWith('HTTP ') || normalized.message.startsWith('Blocked ') || normalized.message.startsWith('Unsupported ') || normalized.message.startsWith('Response ')) {
+        throw normalized;
+      }
+      lastError = normalized;
+      if (attempt < maxRetries) {
+        await sleep(baseDelayMs * (attempt + 1));
+        continue;
+      }
+      throw normalized;
+    }
   }
 
-  const etag = response.headers.get('etag');
-  const lastModified = response.headers.get('last-modified');
-  const contentType = response.headers.get('content-type') ?? '';
-
-  if (response.status === 304) {
-    return {
-      status: 304,
-      notModified: true,
-      finalUrl: response.url || parsed.toString(),
-      text: '',
-      etag,
-      lastModified,
-      contentType,
-    };
-  }
-
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} for ${parsed.hostname}`);
-  }
-
-  const contentLength = Number(response.headers.get('content-length') ?? '0');
-  if (contentLength > MAX_RESPONSE_BYTES) {
-    throw new Error(`Response exceeded size limit for ${parsed.hostname}`);
-  }
-
-  const arrayBuffer = await response.arrayBuffer();
-  if (arrayBuffer.byteLength > MAX_RESPONSE_BYTES) {
-    throw new Error(`Response body exceeded size limit for ${parsed.hostname}`);
-  }
-
-  const text = decodeBytes(new Uint8Array(arrayBuffer), contentType);
-
-  return {
-    status: response.status,
-    notModified: false,
-    finalUrl: response.url || parsed.toString(),
-    text,
-    etag,
-    lastModified,
-    contentType,
-  };
+  throw lastError ?? new Error(`Failed to fetch ${parsed.hostname}`);
 }

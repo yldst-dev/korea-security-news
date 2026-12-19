@@ -96,7 +96,10 @@ export class SqliteNewsRepository implements NewsRepository {
         etag TEXT,
         last_modified TEXT,
         last_polled_at TEXT,
-        fail_count INTEGER NOT NULL DEFAULT 0
+        fail_count INTEGER NOT NULL DEFAULT 0,
+        cooldown_until TEXT,
+        last_error TEXT,
+        last_alerted_at TEXT
       );
 
       CREATE TABLE IF NOT EXISTS raw_articles (
@@ -178,12 +181,30 @@ export class SqliteNewsRepository implements NewsRepository {
 
       CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(session_id, id);
     `);
+
+    this.ensureSourceColumns();
+  }
+
+  private ensureSourceColumns(): void {
+    const cols = this.db.prepare('PRAGMA table_info(sources)').all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has('cooldown_until')) {
+      this.db.exec('ALTER TABLE sources ADD COLUMN cooldown_until TEXT');
+    }
+    if (!existing.has('last_error')) {
+      this.db.exec('ALTER TABLE sources ADD COLUMN last_error TEXT');
+    }
+    if (!existing.has('last_alerted_at')) {
+      this.db.exec('ALTER TABLE sources ADD COLUMN last_alerted_at TEXT');
+    }
   }
 
   getSourceState(sourceId: string): SourceSyncState | null {
     const row = this.db
       .prepare(
-        'SELECT source_id, etag, last_modified, last_polled_at, fail_count FROM sources WHERE source_id = ?',
+        `SELECT source_id, etag, last_modified, last_polled_at, fail_count,
+                cooldown_until, last_error, last_alerted_at
+         FROM sources WHERE source_id = ?`,
       )
       .get(sourceId) as
       | {
@@ -192,6 +213,9 @@ export class SqliteNewsRepository implements NewsRepository {
           last_modified: string | null;
           last_polled_at: string | null;
           fail_count: number;
+          cooldown_until: string | null;
+          last_error: string | null;
+          last_alerted_at: string | null;
         }
       | undefined;
 
@@ -205,19 +229,28 @@ export class SqliteNewsRepository implements NewsRepository {
       lastModified: row.last_modified,
       lastPolledAt: row.last_polled_at,
       failCount: row.fail_count,
+      cooldownUntil: row.cooldown_until,
+      lastError: row.last_error,
+      lastAlertedAt: row.last_alerted_at,
     };
   }
 
   upsertSourceState(state: SourceSyncState): void {
     this.db
       .prepare(
-        `INSERT INTO sources (source_id, etag, last_modified, last_polled_at, fail_count)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO sources (
+           source_id, etag, last_modified, last_polled_at, fail_count,
+           cooldown_until, last_error, last_alerted_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(source_id) DO UPDATE SET
            etag = excluded.etag,
            last_modified = excluded.last_modified,
            last_polled_at = excluded.last_polled_at,
-           fail_count = excluded.fail_count`,
+           fail_count = excluded.fail_count,
+           cooldown_until = excluded.cooldown_until,
+           last_error = excluded.last_error,
+           last_alerted_at = excluded.last_alerted_at`,
       )
       .run(
         state.sourceId,
@@ -225,6 +258,9 @@ export class SqliteNewsRepository implements NewsRepository {
         state.lastModified,
         state.lastPolledAt,
         state.failCount,
+        state.cooldownUntil ?? null,
+        state.lastError ?? null,
+        state.lastAlertedAt ?? null,
       );
   }
 
@@ -526,7 +562,9 @@ export class SqliteNewsRepository implements NewsRepository {
   listSourceStates(): SourceSyncState[] {
     const rows = this.db
       .prepare(
-        'SELECT source_id, etag, last_modified, last_polled_at, fail_count FROM sources ORDER BY source_id ASC',
+        `SELECT source_id, etag, last_modified, last_polled_at, fail_count,
+                cooldown_until, last_error, last_alerted_at
+         FROM sources ORDER BY source_id ASC`,
       )
       .all() as Array<{
       source_id: string;
@@ -534,6 +572,9 @@ export class SqliteNewsRepository implements NewsRepository {
       last_modified: string | null;
       last_polled_at: string | null;
       fail_count: number;
+      cooldown_until: string | null;
+      last_error: string | null;
+      last_alerted_at: string | null;
     }>;
 
     return rows.map((row) => ({
@@ -542,6 +583,9 @@ export class SqliteNewsRepository implements NewsRepository {
       lastModified: row.last_modified,
       lastPolledAt: row.last_polled_at,
       failCount: row.fail_count,
+      cooldownUntil: row.cooldown_until,
+      lastError: row.last_error,
+      lastAlertedAt: row.last_alerted_at,
     }));
   }
 
