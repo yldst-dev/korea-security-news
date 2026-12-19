@@ -52,7 +52,7 @@ export interface AgentProgressSink {
 export interface IncidentDetailRecord {
   readonly id: number;
   readonly headline: string;
-  readonly summaryLines: readonly [string, string, string];
+  readonly summaryLines: readonly string[];
   readonly region: string;
   readonly category: string;
   readonly severity: number;

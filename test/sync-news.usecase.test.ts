@@ -102,6 +102,7 @@ test('SyncNewsUseCase publishes once, deduplicates repeat press, and replies on 
       analyzeCalls += 1;
       return {
         isSecurityIncident: true,
+        duplicateOfIncidentId: null,
         region: 'KR',
         category: '취약점/제로데이',
         severity: article.sourceTier === 'official' ? 9 : 7,
@@ -396,6 +397,106 @@ test('executeNow waits for an in-flight scheduled tick instead of skipping with 
     assert.equal(manualStats.skippedBusy, undefined);
     assert.equal(manualStats.sourcesPolled, 1);
     assert.equal(fetchCalls, 2);
+  } finally {
+    repo.close();
+  }
+});
+
+test('SyncNewsUseCase blocks cross-language same-tick duplicates via LLM recent SQLite incident digest', async () => {
+  const repo = new SqliteNewsRepository(':memory:');
+  const published: NotificationPayload[] = [];
+  const seenRecentCounts: number[] = [];
+
+  const fetcher: SourceFetcher = {
+    canHandle: () => true,
+    fetch: async () => ({
+      items: [
+        {
+          sourceId: 'boannews-rss',
+          sourceName: '데일리시큐',
+          sourceTier: 'press',
+          sourceRegion: 'KR',
+          url: 'https://www.dailysecu.com/news/articleView.html?idxno=90001',
+          title: '딜로이트 미국 법인 급여자료 침해, 38만여 명 영향',
+          snippet: '딜로이트 미국 법인의 내부 급여 기록에 외부인이 무단 접근해 38만여 명이 영향을 받았다.',
+          publishedAt: new Date().toISOString(),
+        },
+        {
+          sourceId: 'boannews-rss',
+          sourceName: 'DataBreaches.net',
+          sourceTier: 'press',
+          sourceRegion: 'GLOBAL',
+          url: 'https://databreaches.net/2026/12/19/deloitte-payroll-breach/',
+          title: 'Deloitte payroll breach impacts nearly 390,000 employees',
+          snippet: 'Deloitte confirmed a September hack exposed payroll data for approximately 390,000 staff.',
+          publishedAt: new Date().toISOString(),
+        },
+      ],
+      etag: null,
+      lastModified: null,
+      notModified: false,
+    }),
+  };
+
+  const extractor: BodyExtractor = {
+    extract: async (item) => ({
+      canonicalUrl: item.url,
+      title: item.title,
+      body: item.snippet,
+    }),
+  };
+
+  const analyzer: LlmAnalyzer = {
+    healthCheck: async () => ({ ok: true, oauth: true }),
+    analyze: async (article, context): Promise<SecurityAnalysis> => {
+      const recent = context?.recentIncidents ?? [];
+      seenRecentCounts.push(recent.length);
+      const deloitteHit = recent.find((r) => r.headline.includes('딜로이트'));
+      return {
+        isSecurityIncident: true,
+        duplicateOfIncidentId: deloitteHit ? deloitteHit.id : null,
+        region: 'GLOBAL_HIGH_IMPACT',
+        category: '유출/침해',
+        severity: 8,
+        verification: 'press',
+        headline: article.title.includes('Deloitte')
+          ? '딜로이트 침해사고로 직원 약 39만 명 급여정보 유출'
+          : '딜로이트 미국 법인 급여자료 침해, 38만여 명 영향',
+        summaryLines: [
+          '딜로이트 미국 법인의 내부 급여 기록에 외부인이 무단 접근해 약 39만 명의 직원 정보가 유출됐을 가능성이 확인됐습니다.',
+        ],
+        cves: [],
+        tags: ['딜로이트', '개인정보유출'],
+      };
+    },
+  };
+
+  const notifier: Notifier = {
+    publishIncident: async (payload) => {
+      published.push(payload);
+      return { messageId: 900 + published.length };
+    },
+    sendOperationalAlert: async () => {},
+  };
+
+  const useCase = new SyncNewsUseCase({
+    repository: repo,
+    fetchers: [fetcher],
+    bodyExtractor: extractor,
+    llmAnalyzer: analyzer,
+    notifier,
+    logger: silentLogger,
+    options: { sources: [krPressSource] },
+  });
+
+  try {
+    const stats = await useCase.executeTick(0);
+    assert.deepEqual(seenRecentCounts, [0, 1]);
+    assert.equal(stats.messagesSent, 1);
+    assert.equal(stats.duplicatesSkipped, 1);
+    assert.equal(published.length, 1);
+    assert.equal(repo.listRecentIncidents(10).length, 1);
+    assert.equal(repo.listRecentIncidents(10)[0]?.sourceUrls.length, 2);
   } finally {
     repo.close();
   }

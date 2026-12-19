@@ -112,10 +112,11 @@ test('AdminAgentUseCase supports /crawl, /approve, Hermes memory persistence, an
 
   const analyzer: LlmAnalyzer = {
     healthCheck: async () => ({ ok: true, oauth: true }),
-    analyze: async (_article, personalization): Promise<SecurityAnalysis> => {
-      lastPersonalizationSeen = personalization;
+    analyze: async (_article, context): Promise<SecurityAnalysis> => {
+      lastPersonalizationSeen = context?.personalization;
       return {
         isSecurityIncident: true,
+        duplicateOfIncidentId: null,
         region: 'KR',
         category: '랜섬웨어',
         severity: 8,

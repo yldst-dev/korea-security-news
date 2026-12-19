@@ -9,6 +9,7 @@ import type {
   IncidentCategory,
   IncidentRegion,
   PendingArticleRecord,
+  RecentIncidentDigest,
   SecurityAnalysis,
   SourceRegion,
   SourceSyncState,
@@ -16,6 +17,7 @@ import type {
   StoredIncident,
   VerificationStatus,
 } from '../../domain/entities.js';
+import { tokenizeForSimilarity } from '../../domain/keywords.js';
 import type { NewsRepository } from '../../domain/ports.js';
 
 function sanitizeFtsToken(token: string): string | null {
@@ -390,7 +392,8 @@ export class SqliteNewsRepository implements NewsRepository {
     const nowIso = new Date().toISOString();
     const allCves = [...new Set([...article.extractedCves, ...analysis.cves])];
     const primaryCve = allCves[0] ?? null;
-    const mergedTokens = [...new Set([...article.tokens])];
+    const koreanTokens = tokenizeForSimilarity(analysis.headline, '', allCves);
+    const mergedTokens = [...new Set([...article.tokens, ...koreanTokens])].slice(0, 75);
 
     const result = this.db
       .prepare(
@@ -539,6 +542,47 @@ export class SqliteNewsRepository implements NewsRepository {
       lastModified: row.last_modified,
       lastPolledAt: row.last_polled_at,
       failCount: row.fail_count,
+    }));
+  }
+
+  getIncidentById(incidentId: number): StoredIncident | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, headline, summary_lines_json, region, category, severity,
+                verification, primary_cve, tokens_json, telegram_message_id,
+                dispatch_state, first_seen_at, last_updated_at
+         FROM incidents
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .get(incidentId) as unknown as IncidentRow | undefined;
+
+    return row ? this.mapIncidentRow(row) : null;
+  }
+
+  listRecentIncidentDigests(withinHours: number, limit: number): RecentIncidentDigest[] {
+    const safeLimit = Math.max(1, Math.min(limit, 40));
+    const cutoff = new Date(Date.now() - withinHours * 3600 * 1000).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT id, headline, primary_cve, first_seen_at
+         FROM incidents
+         WHERE first_seen_at >= ?
+         ORDER BY last_updated_at DESC
+         LIMIT ?`,
+      )
+      .all(cutoff, safeLimit) as Array<{
+      id: number;
+      headline: string;
+      primary_cve: string | null;
+      first_seen_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      headline: row.headline,
+      primaryCve: row.primary_cve,
+      firstSeenAt: row.first_seen_at,
     }));
   }
 

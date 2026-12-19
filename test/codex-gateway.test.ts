@@ -122,7 +122,8 @@ test('CodexGatewayAnalyzer adheres to codex2api protocol and enforces darkweb un
   assert.equal(typeof bodyObj['instructions'], 'string');
   assert.equal('service_tier' in bodyObj, false);
   assert.equal(result.verification, 'unverified');
-  assert.equal(result.summaryLines.length, 3);
+  assert.equal(result.summaryLines.length, 1);
+  assert.equal(result.duplicateOfIncidentId, null);
 });
 
 test('CodexGatewayAnalyzer throws GatewayAuthError on HTTP 503 OAuth failure', async () => {
@@ -188,4 +189,52 @@ test('CodexGatewayAnalyzer uses explicit CODEX_MODEL and CODEX_REASONING_EFFORT 
   const bodyObj = capturedBody as Record<string, unknown>;
   assert.equal(bodyObj['model'], 'gpt-5.4-codex');
   assert.deepEqual(bodyObj['reasoning'], { effort: 'medium' });
+});
+
+test('CodexGatewayAnalyzer includes compact recent SQLite incidents and returns duplicateOfIncidentId', async () => {
+  let sentPrompt = '';
+
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as { input?: Array<{ content?: string }> };
+    sentPrompt = body.input?.[0]?.content ?? '';
+    const jsonAnswer = JSON.stringify({
+      isSecurityIncident: true,
+      duplicateOfIncidentId: 12,
+      region: 'GLOBAL_HIGH_IMPACT',
+      category: '유출/침해',
+      severity: 8,
+      verification: 'press',
+      headline: '딜로이트 침해사고로 직원 약 39만 명 급여정보 유출',
+      summary: '딜로이트 미국 법인 급여정보 침해 관련 중복 보도입니다.',
+      cves: [],
+      tags: ['딜로이트'],
+    });
+    const sseBody = `data: ${JSON.stringify({
+      type: 'response.output_text.delta',
+      delta: jsonAnswer,
+    })}\n\ndata: {"type":"response.completed"}\n\n`;
+    return new Response(makeStream([sseBody]), { status: 200 });
+  };
+
+  const analyzer = new CodexGatewayAnalyzer({
+    baseUrl: 'http://192.168.0.10:8080',
+    apiKey: 'cg_vm_key',
+    preferredModel: 'gpt-5.4-codex',
+    fetchFn: fakeFetch,
+  });
+
+  const result = await analyzer.analyze(sampleArticle, {
+    recentIncidents: [
+      {
+        id: 12,
+        headline: '딜로이트 미국 법인 급여자료 침해, 38만여 명 영향',
+        primaryCve: null,
+        firstSeenAt: new Date().toISOString(),
+      },
+    ],
+  });
+
+  assert.match(sentPrompt, /#12 \| 딜로이트 미국 법인 급여자료 침해/);
+  assert.equal(result.duplicateOfIncidentId, 12);
+  assert.equal(result.summaryLines[0], '딜로이트 미국 법인 급여정보 침해 관련 중복 보도입니다.');
 });

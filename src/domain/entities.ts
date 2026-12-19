@@ -66,14 +66,27 @@ export type VerificationStatus = 'official' | 'press' | 'unverified';
 
 export interface SecurityAnalysis {
   readonly isSecurityIncident: boolean;
+  readonly duplicateOfIncidentId: number | null;
   readonly region: IncidentRegion;
   readonly category: IncidentCategory;
   readonly severity: number;
   readonly verification: VerificationStatus;
   readonly headline: string;
-  readonly summaryLines: readonly [string, string, string];
+  readonly summaryLines: readonly string[];
   readonly cves: readonly string[];
   readonly tags: readonly string[];
+}
+
+export interface RecentIncidentDigest {
+  readonly id: number;
+  readonly headline: string;
+  readonly primaryCve: string | null;
+  readonly firstSeenAt: string;
+}
+
+export interface AnalyzeArticleContext {
+  readonly personalization?: string | undefined;
+  readonly recentIncidents?: readonly RecentIncidentDigest[] | undefined;
 }
 
 export type DispatchState =
@@ -92,7 +105,7 @@ export type ArticleStatus =
 export interface StoredIncident {
   readonly id: number;
   readonly headline: string;
-  readonly summaryLines: readonly [string, string, string];
+  readonly summaryLines: readonly string[];
   readonly region: IncidentRegion;
   readonly category: IncidentCategory;
   readonly severity: number;
@@ -122,7 +135,7 @@ export interface PendingArticleRecord {
 export interface NotificationPayload {
   readonly incidentId: number;
   readonly headline: string;
-  readonly summaryLines: readonly [string, string, string];
+  readonly summaryLines: readonly string[];
   readonly region: IncidentRegion;
   readonly category: IncidentCategory;
   readonly severity: number;

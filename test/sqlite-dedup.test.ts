@@ -31,6 +31,7 @@ function makeArticle(url: string, title: string, body: string): ExtractedArticle
 
 const sampleAnalysis: SecurityAnalysis = {
   isSecurityIncident: true,
+  duplicateOfIncidentId: null,
   region: 'KR',
   category: '유출/침해',
   severity: 8,

@@ -131,9 +131,15 @@ export class RssSourceFetcher implements SourceFetcher {
         entry.pubDate ?? entry.published ?? entry.updated ?? entry['dc:date'],
       );
 
+      const entryPublisher = stripHtml(extractText(entry.source));
+      const resolvedSourceName =
+        source.id === 'google-news-kr-rss' && entryPublisher
+          ? entryPublisher
+          : source.name;
+
       items.push({
         sourceId: source.id,
-        sourceName: source.name,
+        sourceName: resolvedSourceName,
         sourceTier: source.tier,
         sourceRegion: source.region,
         url,

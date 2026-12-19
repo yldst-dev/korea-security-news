@@ -9,24 +9,44 @@ function escapeHtml(text: string): string {
     .replaceAll('"', '&quot;');
 }
 
-function verificationLabel(verification: NotificationPayload['verification']): string {
+function shortRegionLabel(region: NotificationPayload['region']): string {
+  return region === 'KR' ? '국내' : '해외';
+}
+
+function shortCategoryLabel(category: NotificationPayload['category']): string {
+  switch (category) {
+    case '유출/침해':
+      return '유출';
+    case '랜섬웨어':
+      return '랜섬웨어';
+    case '취약점/제로데이':
+      return '취약점';
+    case 'APT/국가배후':
+      return 'APT';
+    case '악성코드/피싱':
+      return '악성코드';
+    case '정책/제재':
+      return '정책';
+  }
+}
+
+function verificationSuffix(verification: NotificationPayload['verification']): string | null {
   if (verification === 'official') {
     return '공식';
   }
-  if (verification === 'press') {
-    return '보도';
+  if (verification === 'unverified') {
+    return '미확인';
   }
-  return '미확인';
+  return null;
 }
 
-function regionLabel(region: NotificationPayload['region']): string {
-  if (region === 'KR') {
-    return '국내';
-  }
-  if (region === 'GLOBAL_KR_RELATED') {
-    return '해외·한국연관';
-  }
-  return '해외·주요';
+function formatCompactParagraph(summaryLines: readonly string[]): string {
+  return summaryLines
+    .map((line) => line.replace(/^\s*(?:\d+[.)]|[-•*])\s+/, '').trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function isKstQuietHours(
@@ -45,20 +65,21 @@ function isKstQuietHours(
 }
 
 export function formatTelegramMessage(payload: NotificationPayload): string {
-  const prefixParts = [
+  const labelParts = [
     payload.isUpdate ? '후속' : null,
-    payload.severity >= 8 ? '긴급' : null,
-    regionLabel(payload.region),
-    payload.category,
-    verificationLabel(payload.verification),
+    shortRegionLabel(payload.region),
+    shortCategoryLabel(payload.category),
+    verificationSuffix(payload.verification),
   ].filter(Boolean);
 
+  const urgentPrefix = payload.severity >= 8 ? '🚨 ' : '';
+  const bracketContent = `${urgentPrefix}${labelParts.join(' · ')}`;
+  const summaryParagraph = formatCompactParagraph(payload.summaryLines);
+
   const lines: string[] = [
-    `<b>[${escapeHtml(prefixParts.join(' · '))}] ${escapeHtml(payload.headline)}</b>`,
+    `<b>[${escapeHtml(bracketContent)}] ${escapeHtml(payload.headline)}</b>`,
     '',
-    `1. ${escapeHtml(payload.summaryLines[0])}`,
-    `2. ${escapeHtml(payload.summaryLines[1])}`,
-    `3. ${escapeHtml(payload.summaryLines[2])}`,
+    escapeHtml(summaryParagraph),
   ];
 
   if (payload.cves.length > 0) {
@@ -75,7 +96,7 @@ export function formatTelegramMessage(payload: NotificationPayload): string {
 
   lines.push(
     '',
-    `출처: ${escapeHtml(payload.sourceName)} · <a href="${escapeHtml(payload.sourceUrl)}">원문 보기</a>`,
+    `${escapeHtml(payload.sourceName)} · <a href="${escapeHtml(payload.sourceUrl)}">원문보기</a>`,
   );
 
   return lines.join('\n');

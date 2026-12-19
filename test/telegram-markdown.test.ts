@@ -4,6 +4,7 @@ import {
   markdownToTelegramHtml,
   splitMarkdownForTelegram,
 } from '../src/infrastructure/telegram/telegram-markdown.js';
+import { formatTelegramMessage } from '../src/infrastructure/telegram/telegram.notifier.js';
 
 test('markdownToTelegramHtml renders LLM bold, links, bullets, and inline code cleanly', () => {
   const input = [
@@ -49,4 +50,56 @@ test('markdownToTelegramHtml blocks unsafe non-HTTP links and splits long replie
   const chunks = splitMarkdownForTelegram(longText, 1000);
   assert.ok(chunks.length >= 5);
   assert.equal(chunks.every((c) => c.length <= 1000), true);
+});
+
+test('formatTelegramMessage renders concise emoji header, unnumbered 3-line paragraph, and compact source footer', () => {
+  const formatted = formatTelegramMessage({
+    incidentId: 1,
+    headline: '딜로이트 미국 법인 급여자료 침해, 38만여 명 영향',
+    summaryLines: [
+      '1. 딜로이트 미국 법인의 내부 급여 기록에 외부인이 무단 접근한 사실이 확인됐습니다.',
+      '2. 38만 9,450명이 영향을 받았으며 사회보장번호와 계좌정보 유출 가능성이 제기됐습니다.',
+      '3. 회사는 접근을 차단하고 대상자에게 개별 통지했습니다.',
+    ],
+    region: 'GLOBAL_HIGH_IMPACT',
+    category: '유출/침해',
+    severity: 8,
+    verification: 'press',
+    cves: [],
+    tags: ['딜로이트', '개인정보유출'],
+    sourceName: '데일리시큐',
+    sourceUrl: 'https://www.dailysecu.com/news/articleView.html?idxno=1',
+    publishedAt: new Date().toISOString(),
+    replyToMessageId: null,
+    isUpdate: false,
+  });
+
+  assert.match(formatted, /^<b>\[🚨 해외 · 유출\] 딜로이트 미국 법인 급여자료 침해, 38만여 명 영향<\/b>/);
+  assert.equal(formatted.includes('1. '), false);
+  assert.equal(formatted.includes('2. '), false);
+  assert.equal(formatted.includes('3. '), false);
+  assert.match(formatted, /확인됐습니다\. 38만 9,450명이/);
+  assert.equal(formatted.includes('출처:'), false);
+  assert.match(
+    formatted,
+    /데일리시큐 · <a href="https:\/\/www\.dailysecu\.com\/news\/articleView\.html\?idxno=1">원문보기<\/a>$/,
+  );
+
+  const domesticNonUrgent = formatTelegramMessage({
+    incidentId: 2,
+    headline: '웹젠 운영관리 서버 해킹 의심',
+    summaryLines: ['웹젠 서버 해킹 의심 보도가 나왔습니다.'],
+    region: 'KR',
+    category: '유출/침해',
+    severity: 6,
+    verification: 'press',
+    cves: [],
+    tags: ['웹젠'],
+    sourceName: '보안뉴스',
+    sourceUrl: 'https://www.boannews.com/news/articleView.html?idxno=2',
+    publishedAt: new Date().toISOString(),
+    replyToMessageId: null,
+    isUpdate: false,
+  });
+  assert.match(domesticNonUrgent, /^<b>\[국내 · 유출\] 웹젠 운영관리 서버 해킹 의심<\/b>/);
 });

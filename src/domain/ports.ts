@@ -8,12 +8,14 @@ import type {
   ResponsesToolDefinition,
 } from './agent-types.js';
 import type {
+  AnalyzeArticleContext,
   ArticleStatus,
   DispatchState,
   ExtractedArticle,
   NotificationPayload,
   PendingArticleRecord,
   RawFeedItem,
+  RecentIncidentDigest,
   SecurityAnalysis,
   SourceConfig,
   SourceSyncState,
@@ -43,7 +45,7 @@ export interface BodyExtractor {
 
 export interface LlmAnalyzer {
   healthCheck(): Promise<{ readonly ok: boolean; readonly oauth: boolean; readonly detail?: string }>;
-  analyze(article: ExtractedArticle, personalizationContext?: string): Promise<SecurityAnalysis>;
+  analyze(article: ExtractedArticle, context?: AnalyzeArticleContext): Promise<SecurityAnalysis>;
 }
 
 export interface AgentLlmClient {
@@ -101,6 +103,8 @@ export interface NewsRepository {
   countSentLastHour(): number;
   pruneOldBodies(olderThanDays: number): number;
   listSourceStates(): SourceSyncState[];
+  getIncidentById(incidentId: number): StoredIncident | null;
+  listRecentIncidentDigests(withinHours: number, limit: number): RecentIncidentDigest[];
   listRecentIncidents(limit: number, dispatchState?: DispatchState): StoredIncident[];
   searchIncidents(query: string, limit: number): StoredIncident[];
   getIncidentDetail(incidentId: number): IncidentDetailRecord | null;

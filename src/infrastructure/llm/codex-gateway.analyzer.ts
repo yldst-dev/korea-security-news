@@ -5,7 +5,12 @@ import type {
   ResponsesInputItem,
   ResponsesToolDefinition,
 } from '../../domain/agent-types.js';
-import type { ExtractedArticle, SecurityAnalysis } from '../../domain/entities.js';
+import type {
+  AnalyzeArticleContext,
+  ExtractedArticle,
+  RecentIncidentDigest,
+  SecurityAnalysis,
+} from '../../domain/entities.js';
 import { GatewayAuthError, GatewayTemporaryError } from '../../domain/errors.js';
 import type { AgentLlmClient, LlmAnalyzer } from '../../domain/ports.js';
 
@@ -18,32 +23,39 @@ const SYSTEM_INSTRUCTIONS = [
   '판별 기준:',
   '1) 해킹, 개인정보 유출, 랜섬웨어, 침해사고, 주요 보안 취약점(CVE/제로데이), APT, 악성코드, 공급망 공격, 보안 규제 및 과징금 처분만 isSecurityIncident=true로 분류하세요.',
   '2) 단순 제품 홍보, 행사, MOU, 채용, 주가 기사는 isSecurityIncident=false, region="DROP"으로 분류하세요.',
-  '3) region 기준: 국내 사건은 "KR", 해외 사건 중 한국 기업·기관·이용자·북한 위협그룹(Lazarus/Kimsuky/Andariel 등)과 관련 있으면 "GLOBAL_KR_RELATED", 한국과 직접 관련은 없으나 파급력이 큰 대형 제로데이·대규모 유출·주요 인프라 공격은 "GLOBAL_HIGH_IMPACT", 그 외 영향이 작은 해외 단신은 "DROP"으로 지정하세요.',
-  '4) verification 기준: 정부기관(KISA, PIPC, CISA, 벤더 공식 공지)은 "official", 언론 보도는 "press", 다크웹 유출 사이트 일방 주장은 "unverified"로 지정하세요.',
-  '5) headline은 45자 이내의 자연스러운 한국어 핵심 제목으로 작성하고 과장이나 추측을 넣지 마세요.',
-  '6) summaryLines는 반드시 정확히 3개의 한국어 문장 배열로 작성하세요: [1번: 무슨 사건인지 핵심 사실, 2번: 피해 규모 또는 영향 범위, 3번: 현재 대응 현황 또는 권고 조치]. 원문에 없는 수치나 사실은 지어내지 말고, 확인되지 않은 내용은 "추정" 또는 "주장"이라고 명시하세요.',
+  '3) 중복 사건 판별(중요): 입력에 함께 제공된 "최근 등록 사건 목록" 중 언어(영문/한글)나 수치 표현(예: 38만여 명 vs 약 39만 명)만 다를 뿐 같은 침해사고·같은 기업 유출·같은 CVE를 다루는 사건이 이미 있으면 duplicateOfIncidentId에 해당 번호(정수)를 반드시 지정하세요. 새 사건이면 null을 넣으세요. duplicateOfIncidentId가 null이 아니면 토큰 절약을 위해 summary는 한 문장으로 짧게 작성하세요.',
+  '4) region 기준: 국내 사건은 "KR", 해외 사건 중 한국 기업·기관·이용자·북한 위협그룹(Lazarus/Kimsuky/Andariel 등)과 관련 있으면 "GLOBAL_KR_RELATED", 한국과 직접 관련은 없으나 파급력이 큰 대형 제로데이·대규모 유출·주요 인프라 공격은 "GLOBAL_HIGH_IMPACT", 그 외 영향이 작은 해외 단신은 "DROP"으로 지정하세요.',
+  '5) verification 기준: 정부기관(KISA, PIPC, CISA, 벤더 공식 공지)은 "official", 언론 보도는 "press", 다크웹 유출 사이트 일방 주장은 "unverified"로 지정하세요.',
+  '6) headline은 45자 이내의 자연스러운 한국어 핵심 제목으로 작성하고 과장이나 추측을 넣지 마세요.',
+  '7) summary는 번호(1., 2., 3.)나 불릿 기호 없이 자연스럽게 이어지는 하나의 짧은 문단(모바일 기준 약 3줄 분량, 2~3문장)으로 작성하세요. 사건 핵심, 영향 범위, 확인된 대응을 자연스럽게 녹여 쓰되, 원문에 없는 내용이나 "기사에 제시되지 않았다" 같은 군더더기 문장은 절대 쓰지 마세요.',
   '출력 JSON 스키마:',
-  '{"isSecurityIncident":boolean,"region":"KR"|"GLOBAL_KR_RELATED"|"GLOBAL_HIGH_IMPACT"|"DROP","category":"유출/침해"|"랜섬웨어"|"취약점/제로데이"|"APT/국가배후"|"악성코드/피싱"|"정책/제재","severity":1~10 정수,"verification":"official"|"press"|"unverified","headline":"string","summaryLines":["string","string","string"],"cves":["CVE-..."],"tags":["태그1","태그2"]}',
+  '{"isSecurityIncident":boolean,"duplicateOfIncidentId":number|null,"region":"KR"|"GLOBAL_KR_RELATED"|"GLOBAL_HIGH_IMPACT"|"DROP","category":"유출/침해"|"랜섬웨어"|"취약점/제로데이"|"APT/국가배후"|"악성코드/피싱"|"정책/제재","severity":1~10 정수,"verification":"official"|"press"|"unverified","headline":"string","summary":"string","cves":["CVE-..."],"tags":["태그1","태그2"]}',
 ].join('\n');
 
-const securityAnalysisSchema = z.object({
-  isSecurityIncident: z.boolean(),
-  region: z.enum(['KR', 'GLOBAL_KR_RELATED', 'GLOBAL_HIGH_IMPACT', 'DROP']),
-  category: z.enum([
-    '유출/침해',
-    '랜섬웨어',
-    '취약점/제로데이',
-    'APT/국가배후',
-    '악성코드/피싱',
-    '정책/제재',
-  ]),
-  severity: z.number().int().min(1).max(10),
-  verification: z.enum(['official', 'press', 'unverified']),
-  headline: z.string().min(1).max(120),
-  summaryLines: z.tuple([z.string().min(1), z.string().min(1), z.string().min(1)]),
-  cves: z.array(z.string()).default([]),
-  tags: z.array(z.string()).max(6).default([]),
-});
+const securityAnalysisSchema = z
+  .object({
+    isSecurityIncident: z.boolean(),
+    duplicateOfIncidentId: z.number().int().positive().nullable().optional().default(null),
+    region: z.enum(['KR', 'GLOBAL_KR_RELATED', 'GLOBAL_HIGH_IMPACT', 'DROP']),
+    category: z.enum([
+      '유출/침해',
+      '랜섬웨어',
+      '취약점/제로데이',
+      'APT/국가배후',
+      '악성코드/피싱',
+      '정책/제재',
+    ]),
+    severity: z.number().int().min(1).max(10),
+    verification: z.enum(['official', 'press', 'unverified']),
+    headline: z.string().min(1).max(120),
+    summary: z.string().min(1).optional(),
+    summaryLines: z.array(z.string().min(1)).min(1).max(3).optional(),
+    cves: z.array(z.string()).default([]),
+    tags: z.array(z.string()).max(6).default([]),
+  })
+  .refine((val) => Boolean(val.summary?.trim() || (val.summaryLines && val.summaryLines.length > 0)), {
+    message: 'Either summary or summaryLines is required',
+  });
 
 export interface CodexGatewayOptions {
   readonly baseUrl: string;
@@ -273,20 +285,42 @@ export function extractJsonObject(rawText: string): string {
   return trimmed.slice(start, end + 1);
 }
 
-function buildUserPrompt(article: ExtractedArticle, retryHint: string | null): string {
+function buildUserPrompt(
+  article: ExtractedArticle,
+  recentIncidents: readonly RecentIncidentDigest[],
+  retryHint: string | null,
+): string {
   const lines = [
     `출처: ${article.sourceName} (등급: ${article.sourceTier}, 지역: ${article.sourceRegion})`,
     `발행시각: ${article.publishedAt}`,
     `URL: ${article.canonicalUrl}`,
     `감지된 CVE: ${article.extractedCves.length > 0 ? article.extractedCves.join(', ') : '없음'}`,
-    `제목: ${article.title}`,
-    '본문:',
-    article.body.slice(0, 6000),
   ];
+
+  if (recentIncidents.length > 0) {
+    lines.push('최근 72시간 내 등록된 사건 목록 (중복이면 duplicateOfIncidentId 지정):');
+    for (const item of recentIncidents) {
+      const cveSuffix = item.primaryCve ? ` [${item.primaryCve}]` : '';
+      lines.push(`#${item.id} | ${item.headline}${cveSuffix}`);
+    }
+  }
+
+  lines.push(`제목: ${article.title}`, '본문:', article.body.slice(0, 5000));
+
   if (retryHint) {
     lines.push('', `재시도 안내: ${retryHint}`);
   }
   return lines.join('\n');
+}
+
+function cleanParagraphSummary(raw: string): string {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:\d+[.)]|[-•*])\s+/, '').trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function isTextModelId(id: string): boolean {
@@ -385,24 +419,32 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
 
   async analyze(
     article: ExtractedArticle,
-    personalizationContext?: string,
+    context?: AnalyzeArticleContext,
   ): Promise<SecurityAnalysis> {
     const model = await this.resolveModel();
     let lastError: unknown = null;
-    const instructions = personalizationContext?.trim()
-      ? `${SYSTEM_INSTRUCTIONS}\n\n관리자 개인화 기준(심각도 가중 및 요약 관점에 반영):\n${personalizationContext.trim().slice(0, 1500)}`
+    const personalization = context?.personalization?.trim();
+    const recentIncidents = context?.recentIncidents ?? [];
+    const validIncidentIds = new Set(recentIncidents.map((i) => i.id));
+    const instructions = personalization
+      ? `${SYSTEM_INSTRUCTIONS}\n\n관리자 개인화 기준(심각도 가중 및 요약 관점에 반영):\n${personalization.slice(0, 1500)}`
       : SYSTEM_INSTRUCTIONS;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const retryHint =
         attempt === 1
-          ? '이전 응답이 JSON 스키마와 맞지 않았습니다. 반드시 유효한 단일 JSON 객체와 3개 문자열 배열 summaryLines만 출력하세요.'
+          ? '이전 응답이 JSON 스키마와 맞지 않았습니다. 반드시 유효한 단일 JSON 객체와 번호 없는 문단형 summary만 출력하세요.'
           : null;
 
       const turn = await this.requestResponses({
         model,
         instructions,
-        input: [{ role: 'user', content: buildUserPrompt(article, retryHint) }],
+        input: [
+          {
+            role: 'user',
+            content: buildUserPrompt(article, recentIncidents, retryHint),
+          },
+        ],
       });
 
       try {
@@ -419,18 +461,24 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
         const verification =
           article.sourceTier === 'darkweb' ? 'unverified' : parsed.verification;
 
+        const rawSummary = parsed.summary
+          ? cleanParagraphSummary(parsed.summary)
+          : cleanParagraphSummary((parsed.summaryLines ?? []).join(' '));
+
+        const duplicateId =
+          parsed.duplicateOfIncidentId !== null && validIncidentIds.has(parsed.duplicateOfIncidentId)
+            ? parsed.duplicateOfIncidentId
+            : null;
+
         return {
           isSecurityIncident: parsed.isSecurityIncident,
+          duplicateOfIncidentId: duplicateId,
           region: parsed.region,
           category: parsed.category,
           severity: parsed.severity,
           verification,
           headline: parsed.headline.trim().slice(0, 60),
-          summaryLines: [
-            parsed.summaryLines[0].trim(),
-            parsed.summaryLines[1].trim(),
-            parsed.summaryLines[2].trim(),
-          ],
+          summaryLines: [rawSummary],
           cves: mergedCves,
           tags: parsed.tags
             .map((tag) => tag.replace(/^#+/, '').replace(/\s+/g, '_').trim())

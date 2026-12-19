@@ -21,6 +21,7 @@ import type {
 import {
   decideInitialDispatch,
   findMatchingIncident,
+  findMatchingIncidentAfterAnalysis,
   shouldSendFollowUp,
 } from './dedup-policy.js';
 
@@ -421,7 +422,11 @@ export class SyncNewsUseCase {
             }
 
             const personalization = this.memoryStore?.read('USER');
-            const analysis = await this.llmAnalyzer.analyze(record.article, personalization);
+            const recentIncidents = this.repository.listRecentIncidentDigests(72, 25);
+            const analysis = await this.llmAnalyzer.analyze(record.article, {
+              personalization,
+              recentIncidents,
+            });
             articlesAnalyzed += 1;
             onProgress?.(
               `LLM 분석 진행 중 (${articlesAnalyzed}/${pending.length}건 완료 · 발송 ${messagesSent}건)...`,
@@ -436,10 +441,10 @@ export class SyncNewsUseCase {
               continue;
             }
 
-            const matched = findMatchingIncident(
+            const matched = findMatchingIncidentAfterAnalysis(
               this.repository,
               record.article,
-              analysis.cves,
+              analysis,
             );
 
             if (matched) {
@@ -448,39 +453,46 @@ export class SyncNewsUseCase {
                 record.id,
                 matched.similarity,
               );
-              this.repository.updateArticleStatus(record.id, 'summarized');
-
-              if (
+              const willFollowUp =
                 dispatchDecision === 'sent' &&
                 shouldSendFollowUp(matched.incident, analysis) &&
-                this.repository.countSentLastHour() < this.options.maxMessagesPerHour
-              ) {
-                const sent = await this.dispatchMessage({
-                  incidentId: matched.incident.id,
-                  headline: analysis.headline,
-                  summaryLines: analysis.summaryLines,
-                  region: analysis.region,
-                  category: analysis.category,
-                  severity: analysis.severity,
-                  verification: analysis.verification,
-                  cves: analysis.cves,
-                  tags: analysis.tags,
-                  sourceName: record.article.sourceName,
-                  sourceUrl: record.article.canonicalUrl,
-                  publishedAt: record.article.publishedAt,
-                  replyToMessageId: matched.incident.telegramMessageId,
-                  isUpdate: true,
-                });
-                if (sent !== null) {
-                  this.repository.updateIncidentAfterDispatch(
-                    matched.incident.id,
-                    'sent',
-                    matched.incident.telegramMessageId,
-                    Math.max(matched.incident.severity, analysis.severity),
-                    analysis.verification,
-                  );
-                  messagesSent += 1;
-                }
+                this.repository.countSentLastHour() < this.options.maxMessagesPerHour;
+
+              this.repository.updateArticleStatus(
+                record.id,
+                willFollowUp ? 'summarized' : 'duplicate',
+              );
+
+              if (!willFollowUp) {
+                duplicatesSkipped += 1;
+                continue;
+              }
+
+              const sent = await this.dispatchMessage({
+                incidentId: matched.incident.id,
+                headline: analysis.headline,
+                summaryLines: analysis.summaryLines,
+                region: analysis.region,
+                category: analysis.category,
+                severity: analysis.severity,
+                verification: analysis.verification,
+                cves: analysis.cves,
+                tags: analysis.tags,
+                sourceName: record.article.sourceName,
+                sourceUrl: record.article.canonicalUrl,
+                publishedAt: record.article.publishedAt,
+                replyToMessageId: matched.incident.telegramMessageId,
+                isUpdate: true,
+              });
+              if (sent !== null) {
+                this.repository.updateIncidentAfterDispatch(
+                  matched.incident.id,
+                  'sent',
+                  matched.incident.telegramMessageId,
+                  Math.max(matched.incident.severity, analysis.severity),
+                  analysis.verification,
+                );
+                messagesSent += 1;
               }
               continue;
             }
