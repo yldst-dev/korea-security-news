@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { AgentChatMessage, IncidentDetailRecord } from '../../domain/agent-types.js';
 import type {
   ArticleStatus,
   DispatchState,
@@ -164,6 +165,16 @@ export class SqliteNewsRepository implements NewsRepository {
       );
 
       CREATE INDEX IF NOT EXISTS idx_delivery_sent_at ON delivery_logs(sent_at, status);
+
+      CREATE TABLE IF NOT EXISTS agent_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(session_id, id);
     `);
   }
 
@@ -491,6 +502,200 @@ export class SqliteNewsRepository implements NewsRepository {
       )
       .run(cutoff);
     return Number(res.changes);
+  }
+
+  listSourceStates(): SourceSyncState[] {
+    const rows = this.db
+      .prepare(
+        'SELECT source_id, etag, last_modified, last_polled_at, fail_count FROM sources ORDER BY source_id ASC',
+      )
+      .all() as Array<{
+      source_id: string;
+      etag: string | null;
+      last_modified: string | null;
+      last_polled_at: string | null;
+      fail_count: number;
+    }>;
+
+    return rows.map((row) => ({
+      sourceId: row.source_id,
+      etag: row.etag,
+      lastModified: row.last_modified,
+      lastPolledAt: row.last_polled_at,
+      failCount: row.fail_count,
+    }));
+  }
+
+  listRecentIncidents(limit: number, dispatchState?: DispatchState): StoredIncident[] {
+    const safeLimit = Math.max(1, Math.min(limit, 30));
+    const rows = dispatchState
+      ? (this.db
+          .prepare(
+            `SELECT id, headline, summary_lines_json, region, category, severity,
+                    verification, primary_cve, tokens_json, telegram_message_id,
+                    dispatch_state, first_seen_at, last_updated_at
+             FROM incidents
+             WHERE dispatch_state = ?
+             ORDER BY last_updated_at DESC
+             LIMIT ?`,
+          )
+          .all(dispatchState, safeLimit) as unknown as IncidentRow[])
+      : (this.db
+          .prepare(
+            `SELECT id, headline, summary_lines_json, region, category, severity,
+                    verification, primary_cve, tokens_json, telegram_message_id,
+                    dispatch_state, first_seen_at, last_updated_at
+             FROM incidents
+             ORDER BY last_updated_at DESC
+             LIMIT ?`,
+          )
+          .all(safeLimit) as unknown as IncidentRow[]);
+
+    return rows.map((row) => this.mapIncidentRow(row));
+  }
+
+  searchIncidents(query: string, limit: number): StoredIncident[] {
+    const safeLimit = Math.max(1, Math.min(limit, 20));
+    const tokens = query
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+    const matchQuery = buildFtsMatchQuery(tokens);
+
+    if (matchQuery) {
+      const ftsRows = this.db
+        .prepare(
+          `SELECT i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
+                  i.verification, i.primary_cve, i.tokens_json, i.telegram_message_id,
+                  i.dispatch_state, i.first_seen_at, i.last_updated_at
+           FROM incidents_fts f
+           JOIN incidents i ON i.id = CAST(f.incident_id AS INTEGER)
+           WHERE incidents_fts MATCH ?
+           ORDER BY i.last_updated_at DESC
+           LIMIT ?`,
+        )
+        .all(matchQuery, safeLimit) as unknown as IncidentRow[];
+
+      if (ftsRows.length > 0) {
+        return ftsRows.map((row) => this.mapIncidentRow(row));
+      }
+    }
+
+    const pattern = `%${query.trim()}%`;
+    const fallbackRows = this.db
+      .prepare(
+        `SELECT id, headline, summary_lines_json, region, category, severity,
+                verification, primary_cve, tokens_json, telegram_message_id,
+                dispatch_state, first_seen_at, last_updated_at
+         FROM incidents
+         WHERE headline LIKE ? OR summary_lines_json LIKE ? OR cves_json LIKE ?
+         ORDER BY last_updated_at DESC
+         LIMIT ?`,
+      )
+      .all(pattern, pattern, pattern, safeLimit) as unknown as IncidentRow[];
+
+    return fallbackRows.map((row) => this.mapIncidentRow(row));
+  }
+
+  getIncidentDetail(incidentId: number): IncidentDetailRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, headline, summary_lines_json, region, category, severity,
+                verification, primary_cve, cves_json, telegram_message_id,
+                dispatch_state, first_seen_at, last_updated_at
+         FROM incidents
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .get(incidentId) as
+      | (IncidentRow & { cves_json: string })
+      | undefined;
+
+    if (!row) {
+      return null;
+    }
+
+    const articleRows = this.db
+      .prepare(
+        `SELECT r.source_name, r.title, r.canonical_url, r.body_text, r.published_at
+         FROM incident_articles ia
+         JOIN raw_articles r ON r.id = ia.article_id
+         WHERE ia.incident_id = ?
+         ORDER BY ia.linked_at ASC
+         LIMIT 5`,
+      )
+      .all(incidentId) as Array<{
+      source_name: string;
+      title: string;
+      canonical_url: string;
+      body_text: string;
+      published_at: string;
+    }>;
+
+    return {
+      id: row.id,
+      headline: row.headline,
+      summaryLines: JSON.parse(row.summary_lines_json) as [string, string, string],
+      region: row.region,
+      category: row.category,
+      severity: row.severity,
+      verification: row.verification,
+      primaryCve: row.primary_cve,
+      cves: JSON.parse(row.cves_json) as string[],
+      dispatchState: row.dispatch_state,
+      telegramMessageId: row.telegram_message_id,
+      firstSeenAt: row.first_seen_at,
+      lastUpdatedAt: row.last_updated_at,
+      articles: articleRows.map((a) => ({
+        sourceName: a.source_name,
+        title: a.title,
+        canonicalUrl: a.canonical_url,
+        bodySnippet: a.body_text.slice(0, 1500),
+        publishedAt: a.published_at,
+      })),
+    };
+  }
+
+  getPendingCount(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM raw_articles WHERE status = 'pending'")
+      .get() as { cnt: number };
+    return row.cnt;
+  }
+
+  appendAgentMessage(sessionId: string, role: 'user' | 'assistant', content: string): void {
+    this.db
+      .prepare(
+        'INSERT INTO agent_messages (session_id, role, content, created_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(sessionId, role, content.slice(0, 6000), new Date().toISOString());
+  }
+
+  getRecentAgentMessages(sessionId: string, limit: number): AgentChatMessage[] {
+    const safeLimit = Math.max(1, Math.min(limit, 30));
+    const rows = this.db
+      .prepare(
+        `SELECT role, content, created_at
+         FROM agent_messages
+         WHERE session_id = ?
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(sessionId, safeLimit) as Array<{
+      role: 'user' | 'assistant';
+      content: string;
+      created_at: string;
+    }>;
+
+    return rows.reverse().map((row) => ({
+      role: row.role,
+      content: row.content,
+      createdAt: row.created_at,
+    }));
+  }
+
+  clearAgentSession(sessionId: string): void {
+    this.db.prepare('DELETE FROM agent_messages WHERE session_id = ?').run(sessionId);
   }
 
   close(): void {

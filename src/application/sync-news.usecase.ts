@@ -12,6 +12,7 @@ import type {
   BodyExtractor,
   LlmAnalyzer,
   Logger,
+  MemoryStore,
   NewsRepository,
   Notifier,
   SourceFetcher,
@@ -41,6 +42,7 @@ export interface SyncTickStats {
   readonly messagesSent: number;
   readonly heldUnverified: number;
   readonly authPaused: boolean;
+  readonly skippedBusy?: boolean;
 }
 
 async function runWithConcurrency<T>(
@@ -68,8 +70,10 @@ export class SyncNewsUseCase {
   private readonly llmAnalyzer: LlmAnalyzer;
   private readonly notifier: Notifier;
   private readonly logger: Logger;
+  private readonly memoryStore: MemoryStore | null;
   private readonly options: Required<SyncNewsOptions>;
   private authAlertSent = false;
+  private running = false;
 
   constructor(deps: {
     repository: NewsRepository;
@@ -78,6 +82,7 @@ export class SyncNewsUseCase {
     llmAnalyzer: LlmAnalyzer;
     notifier: Notifier;
     logger: Logger;
+    memoryStore?: MemoryStore;
     options: SyncNewsOptions;
   }) {
     this.repository = deps.repository;
@@ -86,6 +91,7 @@ export class SyncNewsUseCase {
     this.llmAnalyzer = deps.llmAnalyzer;
     this.notifier = deps.notifier;
     this.logger = deps.logger;
+    this.memoryStore = deps.memoryStore ?? null;
     this.options = {
       sources: deps.options.sources,
       maxAnalyzePerTick: deps.options.maxAnalyzePerTick ?? 10,
@@ -97,10 +103,48 @@ export class SyncNewsUseCase {
     };
   }
 
-  async executeTick(tickNumber: number): Promise<SyncTickStats> {
-    const dueSources = this.options.sources.filter(
-      (source) => tickNumber % source.pollEveryTicks === 0,
-    );
+  isBusy(): boolean {
+    return this.running;
+  }
+
+  async executeNow(sourceIds?: readonly string[]): Promise<SyncTickStats> {
+    return this.executeTick(0, sourceIds);
+  }
+
+  async executeTick(
+    tickNumber: number,
+    explicitSourceIds?: readonly string[],
+  ): Promise<SyncTickStats> {
+    if (this.running) {
+      return {
+        sourcesPolled: 0,
+        itemsFetched: 0,
+        articlesQueued: 0,
+        duplicatesSkipped: 0,
+        articlesAnalyzed: 0,
+        messagesSent: 0,
+        heldUnverified: 0,
+        authPaused: false,
+        skippedBusy: true,
+      };
+    }
+
+    this.running = true;
+    try {
+      return await this.runTickInternal(tickNumber, explicitSourceIds);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async runTickInternal(
+    tickNumber: number,
+    explicitSourceIds?: readonly string[],
+  ): Promise<SyncTickStats> {
+    const dueSources =
+      explicitSourceIds && explicitSourceIds.length > 0
+        ? this.options.sources.filter((source) => explicitSourceIds.includes(source.id))
+        : this.options.sources.filter((source) => tickNumber % source.pollEveryTicks === 0);
 
     let itemsFetched = 0;
     let articlesQueued = 0;
@@ -298,7 +342,8 @@ export class SyncNewsUseCase {
               continue;
             }
 
-            const analysis = await this.llmAnalyzer.analyze(record.article);
+            const personalization = this.memoryStore?.read('USER');
+            const analysis = await this.llmAnalyzer.analyze(record.article, personalization);
             articlesAnalyzed += 1;
 
             const dispatchDecision = decideInitialDispatch(analysis, {

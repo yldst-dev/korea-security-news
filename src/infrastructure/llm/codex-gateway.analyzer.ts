@@ -1,7 +1,13 @@
 import { z } from 'zod';
+import type {
+  AgentTurnResponse,
+  ResponsesFunctionCall,
+  ResponsesInputItem,
+  ResponsesToolDefinition,
+} from '../../domain/agent-types.js';
 import type { ExtractedArticle, SecurityAnalysis } from '../../domain/entities.js';
 import { GatewayAuthError, GatewayTemporaryError } from '../../domain/errors.js';
-import type { LlmAnalyzer } from '../../domain/ports.js';
+import type { AgentLlmClient, LlmAnalyzer } from '../../domain/ports.js';
 
 const MODEL_CACHE_TTL_MS = 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -48,18 +54,38 @@ export interface CodexGatewayOptions {
   readonly fetchFn?: typeof fetch;
 }
 
-function extractCompletedText(completedEvent: Record<string, unknown>): string {
+function extractCompletedPayload(completedEvent: Record<string, unknown>): {
+  text: string;
+  toolCalls: ResponsesFunctionCall[];
+} {
   const response = completedEvent.response as Record<string, unknown> | undefined;
   const output = response?.output;
   if (!Array.isArray(output)) {
-    return '';
+    return { text: '', toolCalls: [] };
   }
-  const chunks: string[] = [];
+
+  const textChunks: string[] = [];
+  const toolCalls: ResponsesFunctionCall[] = [];
+
   for (const item of output) {
     if (!item || typeof item !== 'object') {
       continue;
     }
-    const content = (item as Record<string, unknown>).content;
+    const obj = item as Record<string, unknown>;
+    if (
+      obj.type === 'function_call' &&
+      typeof obj.call_id === 'string' &&
+      typeof obj.name === 'string'
+    ) {
+      toolCalls.push({
+        callId: obj.call_id,
+        name: obj.name,
+        argumentsJson: typeof obj.arguments === 'string' ? obj.arguments : '{}',
+      });
+      continue;
+    }
+
+    const content = obj.content;
     if (!Array.isArray(content)) {
       continue;
     }
@@ -70,21 +96,27 @@ function extractCompletedText(completedEvent: Record<string, unknown>): string {
         (part as Record<string, unknown>).type === 'output_text' &&
         typeof (part as Record<string, unknown>).text === 'string'
       ) {
-        chunks.push((part as Record<string, unknown>).text as string);
+        textChunks.push((part as Record<string, unknown>).text as string);
       }
     }
   }
-  return chunks.join('');
+
+  return { text: textChunks.join(''), toolCalls };
 }
 
-export async function parseCodexSseStream(
+export async function parseCodexSseResponse(
   body: ReadableStream<Uint8Array>,
-): Promise<string> {
+): Promise<AgentTurnResponse> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let deltaText = '';
-  let completedFallback = '';
+  let completedFallbackText = '';
+  let completedFallbackCalls: ResponsesFunctionCall[] = [];
+  const callState = new Map<
+    string,
+    { callId: string; name: string; argumentsJson: string }
+  >();
 
   const processLine = (rawLine: string): void => {
     const line = rawLine.trim();
@@ -109,8 +141,72 @@ export async function parseCodexSseStream(
       return;
     }
 
+    if (eventType === 'response.output_item.added' && event.item && typeof event.item === 'object') {
+      const item = event.item as Record<string, unknown>;
+      if (item.type === 'function_call') {
+        const key =
+          typeof item.id === 'string'
+            ? item.id
+            : String(event.output_index ?? callState.size);
+        callState.set(key, {
+          callId: typeof item.call_id === 'string' ? item.call_id : key,
+          name: typeof item.name === 'string' ? item.name : '',
+          argumentsJson: typeof item.arguments === 'string' ? item.arguments : '',
+        });
+      }
+      return;
+    }
+
+    if (
+      eventType === 'response.function_call_arguments.delta' &&
+      typeof event.delta === 'string'
+    ) {
+      const key =
+        typeof event.item_id === 'string'
+          ? event.item_id
+          : String(event.output_index ?? 0);
+      const existing = callState.get(key) ?? { callId: key, name: '', argumentsJson: '' };
+      existing.argumentsJson += event.delta;
+      callState.set(key, existing);
+      return;
+    }
+
+    if (eventType === 'response.function_call_arguments.done') {
+      const key =
+        typeof event.item_id === 'string'
+          ? event.item_id
+          : String(event.output_index ?? 0);
+      const existing = callState.get(key) ?? { callId: key, name: '', argumentsJson: '' };
+      if (typeof event.arguments === 'string') {
+        existing.argumentsJson = event.arguments;
+      }
+      if (typeof event.name === 'string' && event.name) {
+        existing.name = event.name;
+      }
+      callState.set(key, existing);
+      return;
+    }
+
+    if (eventType === 'response.output_item.done' && event.item && typeof event.item === 'object') {
+      const item = event.item as Record<string, unknown>;
+      if (item.type === 'function_call') {
+        const key =
+          typeof item.id === 'string'
+            ? item.id
+            : String(event.output_index ?? callState.size);
+        callState.set(key, {
+          callId: typeof item.call_id === 'string' ? item.call_id : key,
+          name: typeof item.name === 'string' ? item.name : '',
+          argumentsJson: typeof item.arguments === 'string' ? item.arguments : '{}',
+        });
+      }
+      return;
+    }
+
     if (eventType === 'response.completed') {
-      completedFallback = extractCompletedText(event);
+      const fallback = extractCompletedPayload(event);
+      completedFallbackText = fallback.text;
+      completedFallbackCalls = fallback.toolCalls;
       return;
     }
 
@@ -144,7 +240,20 @@ export async function parseCodexSseStream(
     reader.releaseLock();
   }
 
-  return (deltaText || completedFallback).trim();
+  const streamedCalls = [...callState.values()].filter((c) => c.name.length > 0);
+  const toolCalls = streamedCalls.length > 0 ? streamedCalls : completedFallbackCalls;
+
+  return {
+    text: (deltaText || completedFallbackText).trim(),
+    toolCalls,
+  };
+}
+
+export async function parseCodexSseStream(
+  body: ReadableStream<Uint8Array>,
+): Promise<string> {
+  const parsed = await parseCodexSseResponse(body);
+  return parsed.text;
 }
 
 export function extractJsonObject(rawText: string): string {
@@ -187,7 +296,7 @@ function isTextModelId(id: string): boolean {
   );
 }
 
-export class CodexGatewayAnalyzer implements LlmAnalyzer {
+export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly preferredModel: string | null;
@@ -270,9 +379,15 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer {
     return selected;
   }
 
-  async analyze(article: ExtractedArticle): Promise<SecurityAnalysis> {
+  async analyze(
+    article: ExtractedArticle,
+    personalizationContext?: string,
+  ): Promise<SecurityAnalysis> {
     const model = await this.resolveModel();
     let lastError: unknown = null;
+    const instructions = personalizationContext?.trim()
+      ? `${SYSTEM_INSTRUCTIONS}\n\n관리자 개인화 기준(심각도 가중 및 요약 관점에 반영):\n${personalizationContext.trim().slice(0, 1500)}`
+      : SYSTEM_INSTRUCTIONS;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const retryHint =
@@ -280,14 +395,21 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer {
           ? '이전 응답이 JSON 스키마와 맞지 않았습니다. 반드시 유효한 단일 JSON 객체와 3개 문자열 배열 summaryLines만 출력하세요.'
           : null;
 
-      const rawOutput = await this.requestResponses(model, buildUserPrompt(article, retryHint));
+      const turn = await this.requestResponses({
+        model,
+        instructions,
+        input: [{ role: 'user', content: buildUserPrompt(article, retryHint) }],
+      });
+
       try {
-        const jsonText = extractJsonObject(rawOutput);
+        const jsonText = extractJsonObject(turn.text);
         const parsed = securityAnalysisSchema.parse(JSON.parse(jsonText));
         const mergedCves = [
           ...new Set([
             ...article.extractedCves,
-            ...parsed.cves.map((c) => c.trim().toUpperCase()).filter((c) => /^CVE-\d{4}-\d{4,7}$/.test(c)),
+            ...parsed.cves
+              .map((c) => c.trim().toUpperCase())
+              .filter((c) => /^CVE-\d{4}-\d{4,7}$/.test(c)),
           ]),
         ];
         const verification =
@@ -321,7 +443,40 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer {
     );
   }
 
-  private async requestResponses(model: string, userContent: string): Promise<string> {
+  async runAgentTurn(params: {
+    readonly instructions: string;
+    readonly input: readonly ResponsesInputItem[];
+    readonly tools: readonly ResponsesToolDefinition[];
+  }): Promise<AgentTurnResponse> {
+    const model = await this.resolveModel();
+    return this.requestResponses({
+      model,
+      instructions: params.instructions,
+      input: params.input,
+      tools: params.tools,
+    });
+  }
+
+  private async requestResponses(params: {
+    readonly model: string;
+    readonly instructions: string;
+    readonly input: readonly ResponsesInputItem[];
+    readonly tools?: readonly ResponsesToolDefinition[];
+  }): Promise<AgentTurnResponse> {
+    const payload: Record<string, unknown> = {
+      model: params.model,
+      store: false,
+      stream: true,
+      reasoning: { effort: this.reasoningEffort },
+      instructions: params.instructions,
+      input: params.input,
+    };
+
+    if (params.tools && params.tools.length > 0) {
+      payload.tools = params.tools;
+      payload.tool_choice = 'auto';
+    }
+
     const res = await this.fetchFn(`${this.baseUrl}/v1/responses`, {
       method: 'POST',
       headers: {
@@ -329,19 +484,7 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
-      body: JSON.stringify({
-        model,
-        store: false,
-        stream: true,
-        reasoning: { effort: this.reasoningEffort },
-        instructions: SYSTEM_INSTRUCTIONS,
-        input: [
-          {
-            role: 'user',
-            content: userContent,
-          },
-        ],
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
@@ -362,6 +505,6 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer {
       throw new GatewayTemporaryError('Gateway returned empty response stream');
     }
 
-    return parseCodexSseStream(res.body);
+    return parseCodexSseResponse(res.body);
   }
 }

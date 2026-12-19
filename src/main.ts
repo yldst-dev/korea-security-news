@@ -1,4 +1,6 @@
 import { writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { AdminAgentUseCase } from './application/admin-agent.usecase.js';
 import { SyncNewsUseCase } from './application/sync-news.usecase.js';
 import { loadAppConfig } from './infrastructure/config/env.js';
 import { DEFAULT_SOURCES } from './infrastructure/config/sources.js';
@@ -9,7 +11,9 @@ import { NaverHtmlSourceFetcher } from './infrastructure/crawlers/naver-html-fet
 import { RssSourceFetcher } from './infrastructure/crawlers/rss-fetcher.js';
 import { CodexGatewayAnalyzer } from './infrastructure/llm/codex-gateway.analyzer.js';
 import { ConsoleLogger } from './infrastructure/logging/console-logger.js';
+import { FileMemoryStore } from './infrastructure/memory/file-memory.store.js';
 import { SqliteNewsRepository } from './infrastructure/persistence/sqlite-news.repository.js';
+import { TelegramAdminPoller } from './infrastructure/telegram/telegram-admin.poller.js';
 import { DryRunNotifier, TelegramNotifier } from './infrastructure/telegram/telegram.notifier.js';
 
 const HEARTBEAT_PATH = '/tmp/crawler-heartbeat';
@@ -27,6 +31,11 @@ async function main(): Promise<void> {
   const config = loadAppConfig();
   const pollIntervalMs = config.pollIntervalMinutes * 60 * 1000;
   const repository = new SqliteNewsRepository(config.sqliteDbPath);
+  const memoryDir =
+    config.sqliteDbPath === ':memory:'
+      ? './data/memory'
+      : join(dirname(config.sqliteDbPath), 'memory');
+  const memoryStore = new FileMemoryStore(memoryDir);
   writeHeartbeat();
 
   const notifier = config.dryRun
@@ -34,6 +43,7 @@ async function main(): Promise<void> {
     : new TelegramNotifier({
         botToken: config.telegramBotToken,
         chatId: config.telegramChatId,
+        adminChatId: config.telegramAdminChatId,
         quietStartHourKst: config.telegramQuietStartHourKst,
         quietEndHourKst: config.telegramQuietEndHourKst,
       });
@@ -46,7 +56,7 @@ async function main(): Promise<void> {
     requestTimeoutMs: config.codexRequestTimeoutMs,
   });
 
-  const useCase = new SyncNewsUseCase({
+  const syncUseCase = new SyncNewsUseCase({
     repository,
     fetchers: [
       new RssSourceFetcher(),
@@ -58,6 +68,7 @@ async function main(): Promise<void> {
     llmAnalyzer,
     notifier,
     logger,
+    memoryStore,
     options: {
       sources: DEFAULT_SOURCES,
       maxAnalyzePerTick: config.maxAnalyzePerTick,
@@ -67,6 +78,24 @@ async function main(): Promise<void> {
       dryRun: config.dryRun,
     },
   });
+
+  const adminPoller =
+    !config.runOnce && !config.dryRun && config.telegramAdminChatId
+      ? new TelegramAdminPoller({
+          botToken: config.telegramBotToken,
+          adminChatId: config.telegramAdminChatId,
+          adminAgent: new AdminAgentUseCase({
+            repository,
+            syncNewsUseCase: syncUseCase,
+            agentLlm: llmAnalyzer,
+            memoryStore,
+            notifier,
+            sources: DEFAULT_SOURCES,
+            logger,
+          }),
+          logger,
+        })
+      : null;
 
   let stopped = false;
   let timer: NodeJS.Timeout | null = null;
@@ -78,6 +107,7 @@ async function main(): Promise<void> {
       return;
     }
     stopped = true;
+    adminPoller?.stop();
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -97,7 +127,7 @@ async function main(): Promise<void> {
     tickNumber += 1;
     const startedAt = Date.now();
     try {
-      const stats = await useCase.executeTick(currentTick);
+      const stats = await syncUseCase.executeTick(currentTick);
       logger.info('Sync tick completed', {
         tick: currentTick,
         durationMs: Date.now() - startedAt,
@@ -113,18 +143,26 @@ async function main(): Promise<void> {
     }
   };
 
+  let pollerTask: Promise<void> | null = null;
+
   try {
     if (config.runOnce) {
       await runTick();
       return;
     }
 
+    if (adminPoller) {
+      pollerTask = adminPoller.start();
+    }
+
     logger.info('Starting security news crawler', {
       sources: DEFAULT_SOURCES.length,
       pollIntervalMinutes: config.pollIntervalMinutes,
       sqliteDbPath: config.sqliteDbPath,
+      memoryDir,
       codexGatewayUrl: config.codexGatewayUrl,
       codexModel: config.codexModel ?? 'auto',
+      adminAgentEnabled: adminPoller !== null,
     });
 
     while (!stopped) {
@@ -142,6 +180,10 @@ async function main(): Promise<void> {
       });
     }
   } finally {
+    adminPoller?.stop();
+    if (pollerTask) {
+      await pollerTask.catch(() => {});
+    }
     repository.close();
   }
 }

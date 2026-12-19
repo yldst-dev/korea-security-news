@@ -11,6 +11,7 @@ export interface AppConfig {
   readonly codexRequestTimeoutMs: number;
   readonly telegramBotToken: string;
   readonly telegramChatId: string;
+  readonly telegramAdminChatId: string | null;
   readonly telegramMaxMessagesPerHour: number;
   readonly telegramQuietStartHourKst: number;
   readonly telegramQuietEndHourKst: number;
@@ -56,6 +57,7 @@ const envSchema = z.object({
   ),
   TELEGRAM_BOT_TOKEN: z.preprocess(emptyToUndefined, z.string().trim().optional()),
   TELEGRAM_CHAT_ID: z.preprocess(emptyToUndefined, z.string().trim().optional()),
+  TELEGRAM_ADMIN_CHAT_ID: z.preprocess(emptyToUndefined, z.string().trim().optional()),
   TELEGRAM_MAX_MESSAGES_PER_HOUR: z.preprocess(
     emptyToUndefined,
     z.coerce.number().int().min(1).max(60).default(12),
@@ -113,6 +115,7 @@ export function parseAppConfig(
     codexRequestTimeoutMs: parsed.CODEX_REQUEST_TIMEOUT_MS,
     telegramBotToken,
     telegramChatId,
+    telegramAdminChatId: parsed.TELEGRAM_ADMIN_CHAT_ID ?? null,
     telegramMaxMessagesPerHour: parsed.TELEGRAM_MAX_MESSAGES_PER_HOUR,
     telegramQuietStartHourKst: parsed.TELEGRAM_QUIET_START_HOUR_KST,
     telegramQuietEndHourKst: parsed.TELEGRAM_QUIET_END_HOUR_KST,

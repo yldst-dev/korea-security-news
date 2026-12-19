@@ -84,6 +84,7 @@ export function formatTelegramMessage(payload: NotificationPayload): string {
 export class TelegramNotifier implements Notifier {
   private readonly botToken: string;
   private readonly chatId: string;
+  private readonly alertChatId: string;
   private readonly quietStartHourKst: number;
   private readonly quietEndHourKst: number;
   private readonly fetchFn: typeof fetch;
@@ -91,12 +92,14 @@ export class TelegramNotifier implements Notifier {
   constructor(options: {
     botToken: string;
     chatId: string;
+    adminChatId?: string | null;
     quietStartHourKst?: number;
     quietEndHourKst?: number;
     fetchFn?: typeof fetch;
   }) {
     this.botToken = options.botToken;
     this.chatId = options.chatId;
+    this.alertChatId = options.adminChatId?.trim() || options.chatId;
     this.quietStartHourKst = options.quietStartHourKst ?? 23;
     this.quietEndHourKst = options.quietEndHourKst ?? 7;
     this.fetchFn = options.fetchFn ?? fetch;
@@ -149,7 +152,7 @@ export class TelegramNotifier implements Notifier {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          chat_id: this.chatId,
+          chat_id: this.alertChatId,
           text: message,
           disable_notification: false,
         }),

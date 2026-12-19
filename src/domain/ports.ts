@@ -1,4 +1,13 @@
 import type {
+  AgentChatMessage,
+  AgentTurnResponse,
+  IncidentDetailRecord,
+  MemoryFileKey,
+  MemorySnapshot,
+  ResponsesInputItem,
+  ResponsesToolDefinition,
+} from './agent-types.js';
+import type {
   ArticleStatus,
   DispatchState,
   ExtractedArticle,
@@ -33,7 +42,22 @@ export interface BodyExtractor {
 
 export interface LlmAnalyzer {
   healthCheck(): Promise<{ readonly ok: boolean; readonly oauth: boolean; readonly detail?: string }>;
-  analyze(article: ExtractedArticle): Promise<SecurityAnalysis>;
+  analyze(article: ExtractedArticle, personalizationContext?: string): Promise<SecurityAnalysis>;
+}
+
+export interface AgentLlmClient {
+  healthCheck(): Promise<{ readonly ok: boolean; readonly oauth: boolean; readonly detail?: string }>;
+  runAgentTurn(params: {
+    readonly instructions: string;
+    readonly input: readonly ResponsesInputItem[];
+    readonly tools: readonly ResponsesToolDefinition[];
+  }): Promise<AgentTurnResponse>;
+}
+
+export interface MemoryStore {
+  getSnapshot(): MemorySnapshot;
+  read(key: MemoryFileKey): string;
+  update(key: Exclude<MemoryFileKey, 'SOUL'>, mode: 'append' | 'replace', content: string): string;
 }
 
 export interface Notifier {
@@ -74,6 +98,14 @@ export interface NewsRepository {
   ): void;
   countSentLastHour(): number;
   pruneOldBodies(olderThanDays: number): number;
+  listSourceStates(): SourceSyncState[];
+  listRecentIncidents(limit: number, dispatchState?: DispatchState): StoredIncident[];
+  searchIncidents(query: string, limit: number): StoredIncident[];
+  getIncidentDetail(incidentId: number): IncidentDetailRecord | null;
+  getPendingCount(): number;
+  appendAgentMessage(sessionId: string, role: 'user' | 'assistant', content: string): void;
+  getRecentAgentMessages(sessionId: string, limit: number): AgentChatMessage[];
+  clearAgentSession(sessionId: string): void;
   close(): void;
 }
 

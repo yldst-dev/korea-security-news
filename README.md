@@ -33,7 +33,8 @@ cp .env.example .env
 | 변수명 | 필수 여부 | 기본값 | 설명 |
 | :--- | :---: | :--- | :--- |
 | `TELEGRAM_BOT_TOKEN` | 필수 (`--dry-run` 제외) | 없음 | BotFather에서 발급한 Telegram 봇 토큰입니다. |
-| `TELEGRAM_CHAT_ID` | 필수 (`--dry-run` 제외) | 없음 | 메시지를 보낼 Telegram 채널 ID(`@채널명` 또는 `-100...`). |
+| `TELEGRAM_CHAT_ID` | 필수 (`--dry-run` 제외) | 없음 | 뉴스를 보낼 공개 Telegram 채널 ID(`@채널명` 또는 `-100...`). |
+| `TELEGRAM_ADMIN_CHAT_ID` | 선택 | 비활성화 | 관리자 개인 Telegram Chat ID(숫자). 설정하면 관리자 전용 명령어, 개인화 에이전트 대화, 장애 경보가 이 채팅으로만 동작합니다. |
 | `TELEGRAM_MAX_MESSAGES_PER_HOUR` | 선택 | `12` | 시간당 최대 발송 건수(1~60). |
 | `TELEGRAM_QUIET_START_HOUR_KST` | 선택 | `23` | 심야 무음 시작 시각(KST 0~23). 종료 시각과 같으면 무음 모드를 끕니다. |
 | `TELEGRAM_QUIET_END_HOUR_KST` | 선택 | `7` | 심야 무음 종료 시각(KST 0~23). 심야에도 심각도 9 이상은 알림음으로 발송합니다. |
@@ -78,5 +79,14 @@ pnpm start
    - `CODEX_MODEL`: 사용할 모델 ID(비워두면 자동 선택)
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`: 봇 토큰 및 대상 채널 ID
    - `SQLITE_DB_PATH`: Docker 볼륨 경로인 `/app/data/news.db` 유지
-4. **Deploy**를 누르면 `Dockerfile`로 멀티스테이지 빌드 후 백그라운드 워커가 실행되며, SQLite DB는 `korea_security_news_data` 볼륨에 영구 보관되어 재배포 시에도 중복 기록이 유지됩니다.
+4. **Deploy**를 누르면 `Dockerfile`로 멀티스테이지 빌드 후 백그라운드 워커가 실행되며, SQLite DB와 개인화 메모리(`SOUL.md`, `USER.md`, `MEMORY.md`)는 `korea_security_news_data` 볼륨(`/app/data`)에 영구 보관되어 재배포 시에도 유지됩니다.
+
+## 관리자 개인 에이전트 (Hermes 스타일 메모리 및 도구 호출)
+
+`TELEGRAM_ADMIN_CHAT_ID`를 설정하면 허용된 관리자 개인 DM에서만 명령어와 자연어 에이전트 루프가 동작합니다. 다른 Chat ID에서 오는 메시지는 응답 없이 무시됩니다.
+
+- **즉시 실행 명령어**: `/crawl` (전체 즉시 크롤링), `/crawl <sourceId>` (지정 출처 크롤링), `/status`, `/recent [개수]`, `/held` (미확인 다크웹 보류 목록), `/approve <사건ID>` (공개 채널 발행), `/sources`, `/memory`, `/new` (세션 초기화), `/help`
+- **자연어 에이전트 도구**: 즉시 크롤링(`crawl_now`), FTS5 사건 검색(`search_incidents`), 원문 상세 브리핑(`get_incident_detail`), 출처 상태 점검(`list_sources`), 보류 사건 공개 발행(`publish_incident_to_channel`), 개인화 프로필 갱신(`update_user_profile`), 장기 운영 메모(`update_memory`)
+- **지속 개인화 메모리**: `/app/data/memory/` 아래에 `SOUL.md`, `USER.md`, `MEMORY.md`가 생성되며, 관리자가 DM에서 관심 기업·기술 스택·우선순위를 알려주면 `USER.md`에 반영되어 이후 5분 주기 자동 뉴스 분류에도 그대로 적용됩니다.
+
 
