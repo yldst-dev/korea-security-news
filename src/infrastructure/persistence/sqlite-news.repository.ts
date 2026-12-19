@@ -1,0 +1,527 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  ArticleStatus,
+  DispatchState,
+  ExtractedArticle,
+  IncidentCategory,
+  IncidentRegion,
+  PendingArticleRecord,
+  SecurityAnalysis,
+  SourceRegion,
+  SourceSyncState,
+  SourceTier,
+  StoredIncident,
+  VerificationStatus,
+} from '../../domain/entities.js';
+import type { NewsRepository } from '../../domain/ports.js';
+
+function sanitizeFtsToken(token: string): string | null {
+  const cleaned = token.replace(/[^\p{L}\p{N}_]/gu, '').trim();
+  if (cleaned.length < 2) {
+    return null;
+  }
+  return `"${cleaned}"`;
+}
+
+function buildFtsMatchQuery(tokens: readonly string[]): string | null {
+  const safeTokens: string[] = [];
+  for (const token of tokens) {
+    const safe = sanitizeFtsToken(token);
+    if (safe) {
+      safeTokens.push(safe);
+    }
+    if (safeTokens.length >= 16) {
+      break;
+    }
+  }
+  return safeTokens.length > 0 ? safeTokens.join(' OR ') : null;
+}
+
+interface IncidentRow {
+  id: number;
+  headline: string;
+  summary_lines_json: string;
+  region: string;
+  category: string;
+  severity: number;
+  verification: string;
+  primary_cve: string | null;
+  tokens_json: string;
+  telegram_message_id: number | null;
+  dispatch_state: string;
+  first_seen_at: string;
+  last_updated_at: string;
+}
+
+interface PendingArticleRow {
+  id: number;
+  source_id: string;
+  source_name: string;
+  source_tier: string;
+  source_region: string;
+  canonical_url: string;
+  title: string;
+  normalized_title: string;
+  body_text: string;
+  content_hash: string;
+  published_at: string;
+  extracted_cves_json: string;
+  tokens_json: string;
+}
+
+export class SqliteNewsRepository implements NewsRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.initialize();
+  }
+
+  private initialize(): void {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS sources (
+        source_id TEXT PRIMARY KEY,
+        etag TEXT,
+        last_modified TEXT,
+        last_polled_at TEXT,
+        fail_count INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS raw_articles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        source_tier TEXT NOT NULL,
+        source_region TEXT NOT NULL,
+        canonical_url TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        normalized_title TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        extracted_cves_json TEXT NOT NULL,
+        tokens_json TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_raw_articles_hash ON raw_articles(content_hash);
+      CREATE INDEX IF NOT EXISTS idx_raw_articles_status ON raw_articles(status, fetched_at);
+
+      CREATE TABLE IF NOT EXISTS incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        headline TEXT NOT NULL,
+        summary_lines_json TEXT NOT NULL,
+        region TEXT NOT NULL,
+        category TEXT NOT NULL,
+        severity INTEGER NOT NULL,
+        verification TEXT NOT NULL,
+        primary_cve TEXT,
+        cves_json TEXT NOT NULL,
+        tokens_json TEXT NOT NULL,
+        telegram_message_id INTEGER,
+        dispatch_state TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL,
+        last_updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_incidents_cve ON incidents(primary_cve, first_seen_at);
+      CREATE INDEX IF NOT EXISTS idx_incidents_seen ON incidents(first_seen_at);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS incidents_fts USING fts5(
+        incident_id UNINDEXED,
+        search_text
+      );
+
+      CREATE TABLE IF NOT EXISTS incident_articles (
+        incident_id INTEGER NOT NULL,
+        article_id INTEGER NOT NULL,
+        similarity REAL NOT NULL,
+        linked_at TEXT NOT NULL,
+        PRIMARY KEY (incident_id, article_id),
+        FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE CASCADE,
+        FOREIGN KEY (article_id) REFERENCES raw_articles(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS delivery_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        incident_id INTEGER NOT NULL,
+        telegram_message_id INTEGER,
+        is_reply INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        error_message TEXT,
+        sent_at TEXT NOT NULL,
+        FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_sent_at ON delivery_logs(sent_at, status);
+    `);
+  }
+
+  getSourceState(sourceId: string): SourceSyncState | null {
+    const row = this.db
+      .prepare(
+        'SELECT source_id, etag, last_modified, last_polled_at, fail_count FROM sources WHERE source_id = ?',
+      )
+      .get(sourceId) as
+      | {
+          source_id: string;
+          etag: string | null;
+          last_modified: string | null;
+          last_polled_at: string | null;
+          fail_count: number;
+        }
+      | undefined;
+
+    if (!row) {
+      return null;
+    }
+
+    return {
+      sourceId: row.source_id,
+      etag: row.etag,
+      lastModified: row.last_modified,
+      lastPolledAt: row.last_polled_at,
+      failCount: row.fail_count,
+    };
+  }
+
+  upsertSourceState(state: SourceSyncState): void {
+    this.db
+      .prepare(
+        `INSERT INTO sources (source_id, etag, last_modified, last_polled_at, fail_count)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(source_id) DO UPDATE SET
+           etag = excluded.etag,
+           last_modified = excluded.last_modified,
+           last_polled_at = excluded.last_polled_at,
+           fail_count = excluded.fail_count`,
+      )
+      .run(
+        state.sourceId,
+        state.etag,
+        state.lastModified,
+        state.lastPolledAt,
+        state.failCount,
+      );
+  }
+
+  hasCanonicalUrl(canonicalUrl: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS hit FROM raw_articles WHERE canonical_url = ? LIMIT 1')
+      .get(canonicalUrl);
+    return row !== undefined;
+  }
+
+  hasContentHash(contentHash: string, withinHours: number): boolean {
+    const cutoff = new Date(Date.now() - withinHours * 3600 * 1000).toISOString();
+    const row = this.db
+      .prepare(
+        'SELECT 1 AS hit FROM raw_articles WHERE content_hash = ? AND fetched_at >= ? LIMIT 1',
+      )
+      .get(contentHash, cutoff);
+    return row !== undefined;
+  }
+
+  insertArticle(article: ExtractedArticle, status: ArticleStatus): number {
+    const nowIso = new Date().toISOString();
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO raw_articles (
+           source_id, source_name, source_tier, source_region,
+           canonical_url, title, normalized_title, body_text,
+           content_hash, published_at, fetched_at,
+           extracted_cves_json, tokens_json, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        article.sourceId,
+        article.sourceName,
+        article.sourceTier,
+        article.sourceRegion,
+        article.canonicalUrl,
+        article.title,
+        article.normalizedTitle,
+        article.body,
+        article.contentHash,
+        article.publishedAt,
+        nowIso,
+        JSON.stringify(article.extractedCves),
+        JSON.stringify(article.tokens),
+        status,
+      );
+
+    if (result.changes > 0) {
+      return Number(result.lastInsertRowid);
+    }
+
+    const existing = this.db
+      .prepare('SELECT id FROM raw_articles WHERE canonical_url = ? LIMIT 1')
+      .get(article.canonicalUrl) as { id: number };
+    return existing.id;
+  }
+
+  updateArticleStatus(articleId: number, status: ArticleStatus): void {
+    this.db
+      .prepare('UPDATE raw_articles SET status = ? WHERE id = ?')
+      .run(status, articleId);
+  }
+
+  getPendingArticles(limit: number): PendingArticleRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, source_id, source_name, source_tier, source_region,
+                canonical_url, title, normalized_title, body_text,
+                content_hash, published_at, extracted_cves_json, tokens_json
+         FROM raw_articles
+         WHERE status = 'pending'
+         ORDER BY fetched_at ASC
+         LIMIT ?`,
+      )
+      .all(limit) as unknown as PendingArticleRow[];
+
+    return rows.map((row) => ({
+      id: row.id,
+      article: {
+        sourceId: row.source_id,
+        sourceName: row.source_name,
+        sourceTier: row.source_tier as SourceTier,
+        sourceRegion: row.source_region as SourceRegion,
+        canonicalUrl: row.canonical_url,
+        title: row.title,
+        normalizedTitle: row.normalized_title,
+        body: row.body_text,
+        contentHash: row.content_hash,
+        publishedAt: row.published_at,
+        extractedCves: JSON.parse(row.extracted_cves_json) as string[],
+        tokens: JSON.parse(row.tokens_json) as string[],
+      },
+    }));
+  }
+
+  findRecentIncidentByCve(cve: string, withinDays: number): StoredIncident | null {
+    const cutoff = new Date(Date.now() - withinDays * 86400 * 1000).toISOString();
+    const upper = cve.toUpperCase();
+    const row = this.db
+      .prepare(
+        `SELECT id, headline, summary_lines_json, region, category, severity,
+                verification, primary_cve, tokens_json, telegram_message_id,
+                dispatch_state, first_seen_at, last_updated_at
+         FROM incidents
+         WHERE first_seen_at >= ?
+           AND (primary_cve = ? OR cves_json LIKE ?)
+         ORDER BY first_seen_at DESC
+         LIMIT 1`,
+      )
+      .get(cutoff, upper, `%"${upper}"%`) as unknown as IncidentRow | undefined;
+
+    return row ? this.mapIncidentRow(row) : null;
+  }
+
+  findRecentIncidentCandidates(
+    tokens: readonly string[],
+    withinHours: number,
+    limit: number,
+  ): StoredIncident[] {
+    const matchQuery = buildFtsMatchQuery(tokens);
+    if (!matchQuery) {
+      return [];
+    }
+    const cutoff = new Date(Date.now() - withinHours * 3600 * 1000).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
+                i.verification, i.primary_cve, i.tokens_json, i.telegram_message_id,
+                i.dispatch_state, i.first_seen_at, i.last_updated_at
+         FROM incidents_fts f
+         JOIN incidents i ON i.id = CAST(f.incident_id AS INTEGER)
+         WHERE incidents_fts MATCH ?
+           AND i.first_seen_at >= ?
+         ORDER BY bm25(incidents_fts)
+         LIMIT ?`,
+      )
+      .all(matchQuery, cutoff, limit) as unknown as IncidentRow[];
+
+    return rows.map((row) => this.mapIncidentRow(row));
+  }
+
+  createIncident(
+    analysis: SecurityAnalysis,
+    article: ExtractedArticle,
+    articleId: number,
+    dispatchState: DispatchState,
+  ): number {
+    const nowIso = new Date().toISOString();
+    const allCves = [...new Set([...article.extractedCves, ...analysis.cves])];
+    const primaryCve = allCves[0] ?? null;
+    const mergedTokens = [...new Set([...article.tokens])];
+
+    const result = this.db
+      .prepare(
+        `INSERT INTO incidents (
+           headline, summary_lines_json, region, category, severity,
+           verification, primary_cve, cves_json, tokens_json,
+           telegram_message_id, dispatch_state, first_seen_at, last_updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      )
+      .run(
+        analysis.headline,
+        JSON.stringify(analysis.summaryLines),
+        analysis.region,
+        analysis.category,
+        analysis.severity,
+        analysis.verification,
+        primaryCve,
+        JSON.stringify(allCves),
+        JSON.stringify(mergedTokens),
+        dispatchState,
+        nowIso,
+        nowIso,
+      );
+
+    const incidentId = Number(result.lastInsertRowid);
+    const searchText = [
+      analysis.headline,
+      article.normalizedTitle,
+      ...mergedTokens,
+      ...allCves,
+    ].join(' ');
+
+    this.db
+      .prepare('INSERT INTO incidents_fts (incident_id, search_text) VALUES (?, ?)')
+      .run(String(incidentId), searchText);
+
+    this.linkArticleToIncident(incidentId, articleId, 1);
+    return incidentId;
+  }
+
+  linkArticleToIncident(incidentId: number, articleId: number, similarity: number): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO incident_articles (incident_id, article_id, similarity, linked_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(incidentId, articleId, similarity, nowIso);
+
+    this.db
+      .prepare('UPDATE incidents SET last_updated_at = ? WHERE id = ?')
+      .run(nowIso, incidentId);
+  }
+
+  updateIncidentAfterDispatch(
+    incidentId: number,
+    dispatchState: DispatchState,
+    telegramMessageId: number | null,
+    severity?: number,
+    verification?: VerificationStatus,
+  ): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE incidents
+         SET dispatch_state = ?,
+             telegram_message_id = COALESCE(?, telegram_message_id),
+             severity = COALESCE(?, severity),
+             verification = COALESCE(?, verification),
+             last_updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        dispatchState,
+        telegramMessageId,
+        severity ?? null,
+        verification ?? null,
+        nowIso,
+        incidentId,
+      );
+  }
+
+  recordDelivery(
+    incidentId: number,
+    telegramMessageId: number | null,
+    isReply: boolean,
+    status: 'sent' | 'failed',
+    errorMessage: string | null,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO delivery_logs (
+           incident_id, telegram_message_id, is_reply, status, error_message, sent_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        incidentId,
+        telegramMessageId,
+        isReply ? 1 : 0,
+        status,
+        errorMessage,
+        new Date().toISOString(),
+      );
+  }
+
+  countSentLastHour(): number {
+    const cutoff = new Date(Date.now() - 3600 * 1000).toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM delivery_logs
+         WHERE status = 'sent' AND sent_at >= ?`,
+      )
+      .get(cutoff) as { cnt: number };
+    return row.cnt;
+  }
+
+  pruneOldBodies(olderThanDays: number): number {
+    const cutoff = new Date(Date.now() - olderThanDays * 86400 * 1000).toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE raw_articles
+         SET body_text = ''
+         WHERE fetched_at < ? AND body_text != ''`,
+      )
+      .run(cutoff);
+    return Number(res.changes);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private mapIncidentRow(row: IncidentRow): StoredIncident {
+    const urlRows = this.db
+      .prepare(
+        `SELECT r.canonical_url
+         FROM incident_articles ia
+         JOIN raw_articles r ON r.id = ia.article_id
+         WHERE ia.incident_id = ?`,
+      )
+      .all(row.id) as { canonical_url: string }[];
+
+    return {
+      id: row.id,
+      headline: row.headline,
+      summaryLines: JSON.parse(row.summary_lines_json) as [string, string, string],
+      region: row.region as IncidentRegion,
+      category: row.category as IncidentCategory,
+      severity: row.severity,
+      verification: row.verification as VerificationStatus,
+      primaryCve: row.primary_cve,
+      tokens: JSON.parse(row.tokens_json) as string[],
+      telegramMessageId: row.telegram_message_id,
+      dispatchState: row.dispatch_state as DispatchState,
+      firstSeenAt: row.first_seen_at,
+      lastUpdatedAt: row.last_updated_at,
+      sourceUrls: urlRows.map((u) => u.canonical_url),
+    };
+  }
+}

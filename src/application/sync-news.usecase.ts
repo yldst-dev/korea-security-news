@@ -1,0 +1,494 @@
+import type { ExtractedArticle, SourceConfig } from '../domain/entities.js';
+import { GatewayAuthError, GatewayTemporaryError } from '../domain/errors.js';
+import {
+  canonicalizeUrl,
+  computeContentHash,
+  extractCves,
+  normalizeTitle,
+  passesKeywordPreFilter,
+  tokenizeForSimilarity,
+} from '../domain/keywords.js';
+import type {
+  BodyExtractor,
+  LlmAnalyzer,
+  Logger,
+  NewsRepository,
+  Notifier,
+  SourceFetcher,
+} from '../domain/ports.js';
+import {
+  decideInitialDispatch,
+  findMatchingIncident,
+  shouldSendFollowUp,
+} from './dedup-policy.js';
+
+export interface SyncNewsOptions {
+  readonly sources: readonly SourceConfig[];
+  readonly maxAnalyzePerTick?: number;
+  readonly maxMessagesPerHour?: number;
+  readonly crawlConcurrency?: number;
+  readonly minSeverityKr?: number;
+  readonly minSeverityGlobal?: number;
+  readonly dryRun?: boolean;
+}
+
+export interface SyncTickStats {
+  readonly sourcesPolled: number;
+  readonly itemsFetched: number;
+  readonly articlesQueued: number;
+  readonly duplicatesSkipped: number;
+  readonly articlesAnalyzed: number;
+  readonly messagesSent: number;
+  readonly heldUnverified: number;
+  readonly authPaused: boolean;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index];
+      index += 1;
+      if (current !== undefined) {
+        await worker(current);
+      }
+    }
+  });
+  await Promise.all(runners);
+}
+
+export class SyncNewsUseCase {
+  private readonly repository: NewsRepository;
+  private readonly fetchers: readonly SourceFetcher[];
+  private readonly bodyExtractor: BodyExtractor;
+  private readonly llmAnalyzer: LlmAnalyzer;
+  private readonly notifier: Notifier;
+  private readonly logger: Logger;
+  private readonly options: Required<SyncNewsOptions>;
+  private authAlertSent = false;
+
+  constructor(deps: {
+    repository: NewsRepository;
+    fetchers: readonly SourceFetcher[];
+    bodyExtractor: BodyExtractor;
+    llmAnalyzer: LlmAnalyzer;
+    notifier: Notifier;
+    logger: Logger;
+    options: SyncNewsOptions;
+  }) {
+    this.repository = deps.repository;
+    this.fetchers = deps.fetchers;
+    this.bodyExtractor = deps.bodyExtractor;
+    this.llmAnalyzer = deps.llmAnalyzer;
+    this.notifier = deps.notifier;
+    this.logger = deps.logger;
+    this.options = {
+      sources: deps.options.sources,
+      maxAnalyzePerTick: deps.options.maxAnalyzePerTick ?? 10,
+      maxMessagesPerHour: deps.options.maxMessagesPerHour ?? 12,
+      crawlConcurrency: deps.options.crawlConcurrency ?? 5,
+      minSeverityKr: deps.options.minSeverityKr ?? 5,
+      minSeverityGlobal: deps.options.minSeverityGlobal ?? 7,
+      dryRun: deps.options.dryRun ?? false,
+    };
+  }
+
+  async executeTick(tickNumber: number): Promise<SyncTickStats> {
+    const dueSources = this.options.sources.filter(
+      (source) => tickNumber % source.pollEveryTicks === 0,
+    );
+
+    let itemsFetched = 0;
+    let articlesQueued = 0;
+    let duplicatesSkipped = 0;
+
+    await runWithConcurrency(dueSources, this.options.crawlConcurrency, async (source) => {
+      const fetcher = this.fetchers.find((candidate) => candidate.canHandle(source));
+      if (!fetcher) {
+        this.logger.warn('No fetcher registered for source', { sourceId: source.id });
+        return;
+      }
+
+      const prevState = this.repository.getSourceState(source.id);
+      const nowIso = new Date().toISOString();
+
+      try {
+        const result = await fetcher.fetch(source, prevState);
+        this.repository.upsertSourceState({
+          sourceId: source.id,
+          etag: result.etag ?? prevState?.etag ?? null,
+          lastModified: result.lastModified ?? prevState?.lastModified ?? null,
+          lastPolledAt: nowIso,
+          failCount: 0,
+        });
+
+        if (result.notModified) {
+          return;
+        }
+
+        itemsFetched += result.items.length;
+
+        for (const item of result.items) {
+          let preCanonical: string;
+          try {
+            preCanonical = canonicalizeUrl(item.url);
+          } catch {
+            continue;
+          }
+
+          if (this.repository.hasCanonicalUrl(preCanonical)) {
+            duplicatesSkipped += 1;
+            continue;
+          }
+
+          if (
+            !passesKeywordPreFilter(
+              item.title,
+              item.snippet,
+              item.sourceRegion,
+              source.keywordFilterRequired,
+            )
+          ) {
+            continue;
+          }
+
+          let extractedData: { canonicalUrl: string; title: string; body: string };
+          try {
+            extractedData = await this.bodyExtractor.extract(item, source.fetchBody);
+          } catch (err) {
+            this.logger.warn('Body extraction failed, falling back to snippet', {
+              sourceId: source.id,
+              url: preCanonical,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            extractedData = {
+              canonicalUrl: preCanonical,
+              title: item.title,
+              body: item.snippet,
+            };
+          }
+
+          if (
+            extractedData.canonicalUrl !== preCanonical &&
+            this.repository.hasCanonicalUrl(extractedData.canonicalUrl)
+          ) {
+            duplicatesSkipped += 1;
+            continue;
+          }
+
+          const finalBody = extractedData.body.trim() || item.snippet.trim();
+          const finalTitle = extractedData.title.trim() || item.title.trim();
+          if (!finalTitle) {
+            continue;
+          }
+
+          if (
+            !passesKeywordPreFilter(
+              finalTitle,
+              finalBody,
+              item.sourceRegion,
+              source.keywordFilterRequired,
+            )
+          ) {
+            continue;
+          }
+
+          const normalizedTitle = normalizeTitle(finalTitle);
+          const contentHash = computeContentHash(normalizedTitle, finalBody);
+          const extractedCves = extractCves(`${finalTitle} ${finalBody}`);
+          const tokens = tokenizeForSimilarity(finalTitle, finalBody, extractedCves);
+
+          const article: ExtractedArticle = {
+            sourceId: item.sourceId,
+            sourceName: item.sourceName,
+            sourceTier: item.sourceTier,
+            sourceRegion: item.sourceRegion,
+            canonicalUrl: extractedData.canonicalUrl,
+            title: finalTitle,
+            normalizedTitle,
+            body: finalBody.slice(0, 12000),
+            contentHash,
+            publishedAt: item.publishedAt,
+            extractedCves,
+            tokens,
+          };
+
+          if (this.repository.hasContentHash(contentHash, 72)) {
+            this.repository.insertArticle(article, 'duplicate');
+            duplicatesSkipped += 1;
+            continue;
+          }
+
+          const preMatch = findMatchingIncident(this.repository, article);
+          if (preMatch && article.sourceTier !== 'official') {
+            const dupId = this.repository.insertArticle(article, 'duplicate');
+            this.repository.linkArticleToIncident(
+              preMatch.incident.id,
+              dupId,
+              preMatch.similarity,
+            );
+            duplicatesSkipped += 1;
+            continue;
+          }
+
+          this.repository.insertArticle(article, 'pending');
+          articlesQueued += 1;
+        }
+      } catch (err) {
+        const failCount = (prevState?.failCount ?? 0) + 1;
+        this.repository.upsertSourceState({
+          sourceId: source.id,
+          etag: prevState?.etag ?? null,
+          lastModified: prevState?.lastModified ?? null,
+          lastPolledAt: nowIso,
+          failCount,
+        });
+        this.logger.error('Source fetch failed', {
+          sourceId: source.id,
+          failCount,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (failCount === 3 && !this.options.dryRun) {
+          await this.safeAlert(
+            `[수집 장애] ${source.name} (${source.id}) 출처가 3회 연속 실패했습니다.`,
+          );
+        }
+      }
+    });
+
+    const pending = this.repository.getPendingArticles(this.options.maxAnalyzePerTick);
+    let articlesAnalyzed = 0;
+    let messagesSent = 0;
+    let heldUnverified = 0;
+    let authPaused = false;
+
+    if (pending.length > 0) {
+      const health = await this.llmAnalyzer.healthCheck();
+      if (!health.ok || !health.oauth) {
+        authPaused = true;
+        this.logger.error('Codex gateway unavailable or OAuth required', {
+          ok: health.ok,
+          oauth: health.oauth,
+          detail: health.detail,
+        });
+        if (!this.authAlertSent && !this.options.dryRun) {
+          this.authAlertSent = true;
+          await this.safeAlert(
+            '[게이트웨이 점검 필요] codex-gateway OAuth 세션 또는 서버 상태를 확인해 주세요. 신규 기사는 SQLite 대기열에 안전하게 보관 중입니다.',
+          );
+        }
+      } else {
+        this.authAlertSent = false;
+
+        for (const record of pending) {
+          try {
+            const existingBeforeLlm = findMatchingIncident(this.repository, record.article);
+            if (existingBeforeLlm && record.article.sourceTier !== 'official') {
+              this.repository.linkArticleToIncident(
+                existingBeforeLlm.incident.id,
+                record.id,
+                existingBeforeLlm.similarity,
+              );
+              this.repository.updateArticleStatus(record.id, 'duplicate');
+              duplicatesSkipped += 1;
+              continue;
+            }
+
+            const analysis = await this.llmAnalyzer.analyze(record.article);
+            articlesAnalyzed += 1;
+
+            const dispatchDecision = decideInitialDispatch(analysis, {
+              minSeverityKr: this.options.minSeverityKr,
+              minSeverityGlobal: this.options.minSeverityGlobal,
+            });
+            if (dispatchDecision === null) {
+              this.repository.updateArticleStatus(record.id, 'dropped');
+              continue;
+            }
+
+            const matched = findMatchingIncident(
+              this.repository,
+              record.article,
+              analysis.cves,
+            );
+
+            if (matched) {
+              this.repository.linkArticleToIncident(
+                matched.incident.id,
+                record.id,
+                matched.similarity,
+              );
+              this.repository.updateArticleStatus(record.id, 'summarized');
+
+              if (
+                dispatchDecision === 'sent' &&
+                shouldSendFollowUp(matched.incident, analysis) &&
+                this.repository.countSentLastHour() < this.options.maxMessagesPerHour
+              ) {
+                const sent = await this.dispatchMessage({
+                  incidentId: matched.incident.id,
+                  headline: analysis.headline,
+                  summaryLines: analysis.summaryLines,
+                  region: analysis.region,
+                  category: analysis.category,
+                  severity: analysis.severity,
+                  verification: analysis.verification,
+                  cves: analysis.cves,
+                  tags: analysis.tags,
+                  sourceName: record.article.sourceName,
+                  sourceUrl: record.article.canonicalUrl,
+                  publishedAt: record.article.publishedAt,
+                  replyToMessageId: matched.incident.telegramMessageId,
+                  isUpdate: true,
+                });
+                if (sent !== null) {
+                  this.repository.updateIncidentAfterDispatch(
+                    matched.incident.id,
+                    'sent',
+                    matched.incident.telegramMessageId,
+                    Math.max(matched.incident.severity, analysis.severity),
+                    analysis.verification,
+                  );
+                  messagesSent += 1;
+                }
+              }
+              continue;
+            }
+
+            const initialState = dispatchDecision === 'sent' ? 'low_severity' : dispatchDecision;
+            const incidentId = this.repository.createIncident(
+              analysis,
+              record.article,
+              record.id,
+              initialState,
+            );
+            this.repository.updateArticleStatus(record.id, 'summarized');
+
+            if (dispatchDecision === 'held_unverified') {
+              heldUnverified += 1;
+              continue;
+            }
+
+            if (
+              dispatchDecision === 'sent' &&
+              this.repository.countSentLastHour() < this.options.maxMessagesPerHour
+            ) {
+              const sentMessageId = await this.dispatchMessage({
+                incidentId,
+                headline: analysis.headline,
+                summaryLines: analysis.summaryLines,
+                region: analysis.region,
+                category: analysis.category,
+                severity: analysis.severity,
+                verification: analysis.verification,
+                cves: analysis.cves,
+                tags: analysis.tags,
+                sourceName: record.article.sourceName,
+                sourceUrl: record.article.canonicalUrl,
+                publishedAt: record.article.publishedAt,
+                replyToMessageId: null,
+                isUpdate: false,
+              });
+              if (sentMessageId !== null) {
+                this.repository.updateIncidentAfterDispatch(
+                  incidentId,
+                  'sent',
+                  sentMessageId,
+                );
+                messagesSent += 1;
+              } else {
+                this.repository.updateIncidentAfterDispatch(incidentId, 'failed', null);
+              }
+            }
+          } catch (err) {
+            if (err instanceof GatewayAuthError) {
+              authPaused = true;
+              this.logger.error('Codex gateway auth error, pausing LLM batch', {
+                statusCode: err.statusCode,
+                error: err.message,
+              });
+              if (!this.authAlertSent && !this.options.dryRun) {
+                this.authAlertSent = true;
+                await this.safeAlert(
+                  `[게이트웨이 인증 오류] codex-gateway 응답 코드 ${err.statusCode}. API 키 또는 OAuth 로그인을 확인해 주세요.`,
+                );
+              }
+              break;
+            }
+
+            if (err instanceof GatewayTemporaryError) {
+              this.logger.warn('Temporary gateway error, keeping article pending', {
+                articleId: record.id,
+                error: err.message,
+              });
+              continue;
+            }
+
+            this.repository.updateArticleStatus(record.id, 'failed');
+            this.logger.error('Article analysis failed', {
+              articleId: record.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
+    }
+
+    if (tickNumber > 0 && tickNumber % 288 === 0) {
+      this.repository.pruneOldBodies(30);
+    }
+
+    return {
+      sourcesPolled: dueSources.length,
+      itemsFetched,
+      articlesQueued,
+      duplicatesSkipped,
+      articlesAnalyzed,
+      messagesSent,
+      heldUnverified,
+      authPaused,
+    };
+  }
+
+  private async dispatchMessage(payload: Parameters<Notifier['publishIncident']>[0]): Promise<number | null> {
+    try {
+      const res = await this.notifier.publishIncident(payload);
+      this.repository.recordDelivery(
+        payload.incidentId,
+        res.messageId,
+        payload.replyToMessageId !== null,
+        'sent',
+        null,
+      );
+      return res.messageId;
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      this.repository.recordDelivery(
+        payload.incidentId,
+        null,
+        payload.replyToMessageId !== null,
+        'failed',
+        errorMessage,
+      );
+      this.logger.error('Telegram publish failed', {
+        incidentId: payload.incidentId,
+        error: errorMessage,
+      });
+      return null;
+    }
+  }
+
+  private async safeAlert(message: string): Promise<void> {
+    try {
+      await this.notifier.sendOperationalAlert(message);
+    } catch (err) {
+      this.logger.error('Operational alert failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}

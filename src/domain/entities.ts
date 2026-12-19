@@ -1,0 +1,137 @@
+export type SourceKind =
+  | 'rss'
+  | 'naver-html'
+  | 'html-board'
+  | 'cisa-kev'
+  | 'ransomware-kr';
+
+export type SourceTier = 'official' | 'press' | 'darkweb';
+
+export type SourceRegion = 'KR' | 'GLOBAL';
+
+export interface SourceConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: SourceKind;
+  readonly tier: SourceTier;
+  readonly region: SourceRegion;
+  readonly url: string;
+  readonly pollEveryTicks: number;
+  readonly keywordFilterRequired: boolean;
+  readonly fetchBody: boolean;
+  readonly queries?: readonly string[];
+}
+
+export interface RawFeedItem {
+  readonly sourceId: string;
+  readonly sourceName: string;
+  readonly sourceTier: SourceTier;
+  readonly sourceRegion: SourceRegion;
+  readonly url: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly publishedAt: string;
+}
+
+export interface ExtractedArticle {
+  readonly sourceId: string;
+  readonly sourceName: string;
+  readonly sourceTier: SourceTier;
+  readonly sourceRegion: SourceRegion;
+  readonly canonicalUrl: string;
+  readonly title: string;
+  readonly normalizedTitle: string;
+  readonly body: string;
+  readonly contentHash: string;
+  readonly publishedAt: string;
+  readonly extractedCves: readonly string[];
+  readonly tokens: readonly string[];
+}
+
+export type IncidentRegion =
+  | 'KR'
+  | 'GLOBAL_KR_RELATED'
+  | 'GLOBAL_HIGH_IMPACT'
+  | 'DROP';
+
+export type IncidentCategory =
+  | '유출/침해'
+  | '랜섬웨어'
+  | '취약점/제로데이'
+  | 'APT/국가배후'
+  | '악성코드/피싱'
+  | '정책/제재';
+
+export type VerificationStatus = 'official' | 'press' | 'unverified';
+
+export interface SecurityAnalysis {
+  readonly isSecurityIncident: boolean;
+  readonly region: IncidentRegion;
+  readonly category: IncidentCategory;
+  readonly severity: number;
+  readonly verification: VerificationStatus;
+  readonly headline: string;
+  readonly summaryLines: readonly [string, string, string];
+  readonly cves: readonly string[];
+  readonly tags: readonly string[];
+}
+
+export type DispatchState =
+  | 'sent'
+  | 'held_unverified'
+  | 'low_severity'
+  | 'failed';
+
+export type ArticleStatus =
+  | 'pending'
+  | 'duplicate'
+  | 'dropped'
+  | 'summarized'
+  | 'failed';
+
+export interface StoredIncident {
+  readonly id: number;
+  readonly headline: string;
+  readonly summaryLines: readonly [string, string, string];
+  readonly region: IncidentRegion;
+  readonly category: IncidentCategory;
+  readonly severity: number;
+  readonly verification: VerificationStatus;
+  readonly primaryCve: string | null;
+  readonly tokens: readonly string[];
+  readonly telegramMessageId: number | null;
+  readonly dispatchState: DispatchState;
+  readonly firstSeenAt: string;
+  readonly lastUpdatedAt: string;
+  readonly sourceUrls: readonly string[];
+}
+
+export interface SourceSyncState {
+  readonly sourceId: string;
+  readonly etag: string | null;
+  readonly lastModified: string | null;
+  readonly lastPolledAt: string | null;
+  readonly failCount: number;
+}
+
+export interface PendingArticleRecord {
+  readonly id: number;
+  readonly article: ExtractedArticle;
+}
+
+export interface NotificationPayload {
+  readonly incidentId: number;
+  readonly headline: string;
+  readonly summaryLines: readonly [string, string, string];
+  readonly region: IncidentRegion;
+  readonly category: IncidentCategory;
+  readonly severity: number;
+  readonly verification: VerificationStatus;
+  readonly cves: readonly string[];
+  readonly tags: readonly string[];
+  readonly sourceName: string;
+  readonly sourceUrl: string;
+  readonly publishedAt: string;
+  readonly replyToMessageId: number | null;
+  readonly isUpdate: boolean;
+}

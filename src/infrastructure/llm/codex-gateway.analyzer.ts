@@ -1,0 +1,367 @@
+import { z } from 'zod';
+import type { ExtractedArticle, SecurityAnalysis } from '../../domain/entities.js';
+import { GatewayAuthError, GatewayTemporaryError } from '../../domain/errors.js';
+import type { LlmAnalyzer } from '../../domain/ports.js';
+
+const MODEL_CACHE_TTL_MS = 60 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 45_000;
+
+const SYSTEM_INSTRUCTIONS = [
+  '당신은 한국 사이버보안 뉴스 및 침해사고 전문 편집자입니다.',
+  '입력된 기사 제목과 본문을 분석해 반드시 JSON 객체 하나만 출력하세요. 마크다운 코드블록이나 설명 문장은 절대 포함하지 마세요.',
+  '판별 기준:',
+  '1) 해킹, 개인정보 유출, 랜섬웨어, 침해사고, 주요 보안 취약점(CVE/제로데이), APT, 악성코드, 공급망 공격, 보안 규제 및 과징금 처분만 isSecurityIncident=true로 분류하세요.',
+  '2) 단순 제품 홍보, 행사, MOU, 채용, 주가 기사는 isSecurityIncident=false, region="DROP"으로 분류하세요.',
+  '3) region 기준: 국내 사건은 "KR", 해외 사건 중 한국 기업·기관·이용자·북한 위협그룹(Lazarus/Kimsuky/Andariel 등)과 관련 있으면 "GLOBAL_KR_RELATED", 한국과 직접 관련은 없으나 파급력이 큰 대형 제로데이·대규모 유출·주요 인프라 공격은 "GLOBAL_HIGH_IMPACT", 그 외 영향이 작은 해외 단신은 "DROP"으로 지정하세요.',
+  '4) verification 기준: 정부기관(KISA, PIPC, CISA, 벤더 공식 공지)은 "official", 언론 보도는 "press", 다크웹 유출 사이트 일방 주장은 "unverified"로 지정하세요.',
+  '5) headline은 45자 이내의 자연스러운 한국어 핵심 제목으로 작성하고 과장이나 추측을 넣지 마세요.',
+  '6) summaryLines는 반드시 정확히 3개의 한국어 문장 배열로 작성하세요: [1번: 무슨 사건인지 핵심 사실, 2번: 피해 규모 또는 영향 범위, 3번: 현재 대응 현황 또는 권고 조치]. 원문에 없는 수치나 사실은 지어내지 말고, 확인되지 않은 내용은 "추정" 또는 "주장"이라고 명시하세요.',
+  '출력 JSON 스키마:',
+  '{"isSecurityIncident":boolean,"region":"KR"|"GLOBAL_KR_RELATED"|"GLOBAL_HIGH_IMPACT"|"DROP","category":"유출/침해"|"랜섬웨어"|"취약점/제로데이"|"APT/국가배후"|"악성코드/피싱"|"정책/제재","severity":1~10 정수,"verification":"official"|"press"|"unverified","headline":"string","summaryLines":["string","string","string"],"cves":["CVE-..."],"tags":["태그1","태그2"]}',
+].join('\n');
+
+const securityAnalysisSchema = z.object({
+  isSecurityIncident: z.boolean(),
+  region: z.enum(['KR', 'GLOBAL_KR_RELATED', 'GLOBAL_HIGH_IMPACT', 'DROP']),
+  category: z.enum([
+    '유출/침해',
+    '랜섬웨어',
+    '취약점/제로데이',
+    'APT/국가배후',
+    '악성코드/피싱',
+    '정책/제재',
+  ]),
+  severity: z.number().int().min(1).max(10),
+  verification: z.enum(['official', 'press', 'unverified']),
+  headline: z.string().min(1).max(120),
+  summaryLines: z.tuple([z.string().min(1), z.string().min(1), z.string().min(1)]),
+  cves: z.array(z.string()).default([]),
+  tags: z.array(z.string()).max(6).default([]),
+});
+
+export interface CodexGatewayOptions {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly preferredModel: string | null;
+  readonly reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
+  readonly requestTimeoutMs?: number;
+  readonly fetchFn?: typeof fetch;
+}
+
+function extractCompletedText(completedEvent: Record<string, unknown>): string {
+  const response = completedEvent.response as Record<string, unknown> | undefined;
+  const output = response?.output;
+  if (!Array.isArray(output)) {
+    return '';
+  }
+  const chunks: string[] = [];
+  for (const item of output) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const content = (item as Record<string, unknown>).content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    for (const part of content) {
+      if (
+        part &&
+        typeof part === 'object' &&
+        (part as Record<string, unknown>).type === 'output_text' &&
+        typeof (part as Record<string, unknown>).text === 'string'
+      ) {
+        chunks.push((part as Record<string, unknown>).text as string);
+      }
+    }
+  }
+  return chunks.join('');
+}
+
+export async function parseCodexSseStream(
+  body: ReadableStream<Uint8Array>,
+): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let deltaText = '';
+  let completedFallback = '';
+
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) {
+      return;
+    }
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') {
+      return;
+    }
+
+    let event: Record<string, unknown>;
+    try {
+      event = JSON.parse(payload) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const eventType = event.type;
+    if (eventType === 'response.output_text.delta' && typeof event.delta === 'string') {
+      deltaText += event.delta;
+      return;
+    }
+
+    if (eventType === 'response.completed') {
+      completedFallback = extractCompletedText(event);
+      return;
+    }
+
+    if (eventType === 'response.failed' || eventType === 'error') {
+      const msg =
+        typeof event.message === 'string'
+          ? event.message
+          : JSON.stringify(event.error ?? event).slice(0, 200);
+      throw new GatewayTemporaryError(`Codex stream failed: ${msg}`);
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return (deltaText || completedFallback).trim();
+}
+
+export function extractJsonObject(rawText: string): string {
+  const trimmed = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('No JSON object found in model output');
+  }
+  return trimmed.slice(start, end + 1);
+}
+
+function buildUserPrompt(article: ExtractedArticle, retryHint: string | null): string {
+  const lines = [
+    `출처: ${article.sourceName} (등급: ${article.sourceTier}, 지역: ${article.sourceRegion})`,
+    `발행시각: ${article.publishedAt}`,
+    `URL: ${article.canonicalUrl}`,
+    `감지된 CVE: ${article.extractedCves.length > 0 ? article.extractedCves.join(', ') : '없음'}`,
+    `제목: ${article.title}`,
+    '본문:',
+    article.body.slice(0, 6000),
+  ];
+  if (retryHint) {
+    lines.push('', `재시도 안내: ${retryHint}`);
+  }
+  return lines.join('\n');
+}
+
+function isTextModelId(id: string): boolean {
+  const lower = id.toLowerCase();
+  return (
+    !lower.includes('transcribe') &&
+    !lower.includes('realtime') &&
+    !lower.includes('live') &&
+    !lower.includes('whisper') &&
+    !lower.includes('tts')
+  );
+}
+
+export class CodexGatewayAnalyzer implements LlmAnalyzer {
+  private readonly baseUrl: string;
+  private readonly apiKey: string;
+  private readonly preferredModel: string | null;
+  private readonly reasoningEffort: 'none' | 'low' | 'medium' | 'high';
+  private readonly requestTimeoutMs: number;
+  private readonly fetchFn: typeof fetch;
+  private cachedModel: { id: string; expiresAt: number } | null = null;
+
+  constructor(options: CodexGatewayOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.apiKey = options.apiKey;
+    this.preferredModel = options.preferredModel;
+    this.reasoningEffort = options.reasoningEffort ?? 'low';
+    this.requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  async healthCheck(): Promise<{ ok: boolean; oauth: boolean; detail?: string }> {
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}/health`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        return { ok: false, oauth: false, detail: `HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { status?: string; oauth?: boolean };
+      return {
+        ok: data.status === 'ok',
+        oauth: data.oauth === true,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        oauth: false,
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async resolveModel(): Promise<string> {
+    if (this.preferredModel) {
+      return this.preferredModel;
+    }
+
+    if (this.cachedModel && Date.now() < this.cachedModel.expiresAt) {
+      return this.cachedModel.id;
+    }
+
+    const res = await this.fetchFn(`${this.baseUrl}/v1/models`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (res.status === 401 || res.status === 503) {
+      throw new GatewayAuthError(`Gateway model lookup rejected (${res.status})`, res.status);
+    }
+    if (!res.ok) {
+      throw new GatewayTemporaryError(`Failed to list models: HTTP ${res.status}`, res.status);
+    }
+
+    const payload = (await res.json()) as { data?: Array<{ id?: string }> };
+    const ids = (payload.data ?? [])
+      .map((item) => item.id?.trim())
+      .filter((id): id is string => Boolean(id));
+
+    if (ids.length === 0) {
+      throw new GatewayTemporaryError('No models returned by codex-gateway');
+    }
+
+    const selected = ids.find(isTextModelId) ?? ids[0] ?? '';
+
+    this.cachedModel = {
+      id: selected,
+      expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+    };
+    return selected;
+  }
+
+  async analyze(article: ExtractedArticle): Promise<SecurityAnalysis> {
+    const model = await this.resolveModel();
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const retryHint =
+        attempt === 1
+          ? '이전 응답이 JSON 스키마와 맞지 않았습니다. 반드시 유효한 단일 JSON 객체와 3개 문자열 배열 summaryLines만 출력하세요.'
+          : null;
+
+      const rawOutput = await this.requestResponses(model, buildUserPrompt(article, retryHint));
+      try {
+        const jsonText = extractJsonObject(rawOutput);
+        const parsed = securityAnalysisSchema.parse(JSON.parse(jsonText));
+        const mergedCves = [
+          ...new Set([
+            ...article.extractedCves,
+            ...parsed.cves.map((c) => c.trim().toUpperCase()).filter((c) => /^CVE-\d{4}-\d{4,7}$/.test(c)),
+          ]),
+        ];
+        const verification =
+          article.sourceTier === 'darkweb' ? 'unverified' : parsed.verification;
+
+        return {
+          isSecurityIncident: parsed.isSecurityIncident,
+          region: parsed.region,
+          category: parsed.category,
+          severity: parsed.severity,
+          verification,
+          headline: parsed.headline.trim().slice(0, 60),
+          summaryLines: [
+            parsed.summaryLines[0].trim(),
+            parsed.summaryLines[1].trim(),
+            parsed.summaryLines[2].trim(),
+          ],
+          cves: mergedCves,
+          tags: parsed.tags
+            .map((tag) => tag.replace(/^#+/, '').replace(/\s+/g, '_').trim())
+            .filter(Boolean)
+            .slice(0, 4),
+        };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    throw new Error(
+      `Invalid LLM JSON response after retry: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+    );
+  }
+
+  private async requestResponses(model: string, userContent: string): Promise<string> {
+    const res = await this.fetchFn(`${this.baseUrl}/v1/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        model,
+        store: false,
+        stream: true,
+        reasoning: { effort: this.reasoningEffort },
+        instructions: SYSTEM_INSTRUCTIONS,
+        input: [
+          {
+            role: 'user',
+            content: userContent,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
+    });
+
+    if (res.status === 401 || res.status === 503) {
+      throw new GatewayAuthError(`Gateway auth/OAuth error (${res.status})`, res.status);
+    }
+
+    if (res.status === 429 || res.status >= 500) {
+      throw new GatewayTemporaryError(`Gateway temporary error (${res.status})`, res.status);
+    }
+
+    if (!res.ok) {
+      const errorSnippet = (await res.text()).slice(0, 240);
+      throw new Error(`Gateway bad request (${res.status}): ${errorSnippet}`);
+    }
+
+    if (!res.body) {
+      throw new GatewayTemporaryError('Gateway returned empty response stream');
+    }
+
+    return parseCodexSseStream(res.body);
+  }
+}

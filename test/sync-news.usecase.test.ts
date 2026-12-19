@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { SyncNewsUseCase } from '../src/application/sync-news.usecase.js';
+import type {
+  NotificationPayload,
+  RawFeedItem,
+  SecurityAnalysis,
+  SourceConfig,
+} from '../src/domain/entities.js';
+import { GatewayAuthError } from '../src/domain/errors.js';
+import type {
+  BodyExtractor,
+  LlmAnalyzer,
+  Logger,
+  Notifier,
+  SourceFetcher,
+} from '../src/domain/ports.js';
+import { SqliteNewsRepository } from '../src/infrastructure/persistence/sqlite-news.repository.js';
+
+const silentLogger: Logger = {
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+const krPressSource: SourceConfig = {
+  id: 'boannews-rss',
+  name: '보안뉴스',
+  kind: 'rss',
+  tier: 'press',
+  region: 'KR',
+  url: 'https://www.boannews.com/rss/allArticle.xml',
+  pollEveryTicks: 1,
+  keywordFilterRequired: false,
+  fetchBody: false,
+};
+
+const officialSource: SourceConfig = {
+  id: 'kisa-official',
+  name: 'KISA 보안공지',
+  kind: 'rss',
+  tier: 'official',
+  region: 'KR',
+  url: 'https://knvd.krcert.or.kr/rss/security/notice',
+  pollEveryTicks: 1,
+  keywordFilterRequired: false,
+  fetchBody: false,
+};
+
+test('SyncNewsUseCase publishes once, deduplicates repeat press, and replies on official upgrade', async () => {
+  const repo = new SqliteNewsRepository(':memory:');
+  const published: NotificationPayload[] = [];
+  let analyzeCalls = 0;
+
+  let currentItems: Record<string, RawFeedItem[]> = {
+    'boannews-rss': [
+      {
+        sourceId: 'boannews-rss',
+        sourceName: '보안뉴스',
+        sourceTier: 'press',
+        sourceRegion: 'KR',
+        url: 'https://www.boannews.com/news/articleView.html?idxno=1001',
+        title: '국내 클라우드 서비스 CVE-2026-77777 취약점 악용 정황 포착',
+        snippet: '국내 주요 클라우드 장비에서 CVE-2026-77777 취약점이 악용되고 있다.',
+        publishedAt: new Date().toISOString(),
+      },
+      {
+        sourceId: 'boannews-rss',
+        sourceName: '보안뉴스',
+        sourceTier: 'press',
+        sourceRegion: 'KR',
+        url: 'https://www.boannews.com/news/articleView.html?idxno=1002',
+        title: '[속보] 국내 클라우드 CVE-2026-77777 취약점 공격 주의',
+        snippet: '같은 CVE-2026-77777 취약점 관련 후속 언론 보도다.',
+        publishedAt: new Date().toISOString(),
+      },
+    ],
+    'kisa-official': [],
+  };
+
+  const fetcher: SourceFetcher = {
+    canHandle: () => true,
+    fetch: async (source) => ({
+      items: currentItems[source.id] ?? [],
+      etag: null,
+      lastModified: null,
+      notModified: false,
+    }),
+  };
+
+  const extractor: BodyExtractor = {
+    extract: async (item) => ({
+      canonicalUrl: item.url,
+      title: item.title,
+      body: item.snippet,
+    }),
+  };
+
+  const analyzer: LlmAnalyzer = {
+    healthCheck: async () => ({ ok: true, oauth: true }),
+    analyze: async (article): Promise<SecurityAnalysis> => {
+      analyzeCalls += 1;
+      return {
+        isSecurityIncident: true,
+        region: 'KR',
+        category: '취약점/제로데이',
+        severity: article.sourceTier === 'official' ? 9 : 7,
+        verification: article.sourceTier === 'official' ? 'official' : 'press',
+        headline: '국내 클라우드 장비 CVE-2026-77777 긴급 보안 권고',
+        summaryLines: [
+          '국내 클라우드 장비에서 치명적 취약점 CVE-2026-77777이 확인됐습니다.',
+          '인터넷에 노출된 미패치 장비가 원격 침해 위험에 노출돼 있습니다.',
+          '제조사 최신 보안 업데이트를 즉시 적용해야 합니다.',
+        ],
+        cves: ['CVE-2026-77777'],
+        tags: ['취약점', '긴급패치'],
+      };
+    },
+  };
+
+  const notifier: Notifier = {
+    publishIncident: async (payload) => {
+      published.push(payload);
+      return { messageId: 100 + published.length };
+    },
+    sendOperationalAlert: async () => {},
+  };
+
+  const useCase = new SyncNewsUseCase({
+    repository: repo,
+    fetchers: [fetcher],
+    bodyExtractor: extractor,
+    llmAnalyzer: analyzer,
+    notifier,
+    logger: silentLogger,
+    options: { sources: [krPressSource, officialSource] },
+  });
+
+  try {
+    const tick0 = await useCase.executeTick(0);
+    assert.equal(tick0.messagesSent, 1);
+    assert.equal(published.length, 1);
+    assert.equal(published[0]?.replyToMessageId, null);
+
+    currentItems = {
+      'boannews-rss': [],
+      'kisa-official': [
+        {
+          sourceId: 'kisa-official',
+          sourceName: 'KISA 보안공지',
+          sourceTier: 'official',
+          sourceRegion: 'KR',
+          url: 'https://knvd.krcert.or.kr/notice/77777',
+          title: '[보안공지] 클라우드 장비 CVE-2026-77777 긴급 업데이트 권고',
+          snippet: 'KISA가 CVE-2026-77777에 대한 공식 긴급 보안공지를 발표했다.',
+          publishedAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const tick1 = await useCase.executeTick(1);
+    assert.equal(tick1.messagesSent, 1);
+    assert.equal(published.length, 2);
+    assert.equal(published[1]?.replyToMessageId, 101);
+    assert.equal(published[1]?.isUpdate, true);
+    assert.equal(analyzeCalls, 2);
+  } finally {
+    repo.close();
+  }
+});
+
+test('SyncNewsUseCase preserves pending articles and alerts once when gateway returns 503', async () => {
+  const repo = new SqliteNewsRepository(':memory:');
+  const alerts: string[] = [];
+
+  const fetcher: SourceFetcher = {
+    canHandle: () => true,
+    fetch: async () => ({
+      items: [
+        {
+          sourceId: 'boannews-rss',
+          sourceName: '보안뉴스',
+          sourceTier: 'press',
+          sourceRegion: 'KR',
+          url: 'https://www.boannews.com/news/articleView.html?idxno=2001',
+          title: '국내 기업 랜섬웨어 감염 및 개인정보 유출 사고 발생',
+          snippet: '랜섬웨어 공격으로 고객 개인정보 유출이 발생했다.',
+          publishedAt: new Date().toISOString(),
+        },
+      ],
+      etag: null,
+      lastModified: null,
+      notModified: false,
+    }),
+  };
+
+  const extractor: BodyExtractor = {
+    extract: async (item) => ({
+      canonicalUrl: item.url,
+      title: item.title,
+      body: item.snippet,
+    }),
+  };
+
+  const analyzer: LlmAnalyzer = {
+    healthCheck: async () => ({ ok: true, oauth: true }),
+    analyze: async () => {
+      throw new GatewayAuthError('reauth_required', 503);
+    },
+  };
+
+  const notifier: Notifier = {
+    publishIncident: async () => ({ messageId: 1 }),
+    sendOperationalAlert: async (msg) => {
+      alerts.push(msg);
+    },
+  };
+
+  const useCase = new SyncNewsUseCase({
+    repository: repo,
+    fetchers: [fetcher],
+    bodyExtractor: extractor,
+    llmAnalyzer: analyzer,
+    notifier,
+    logger: silentLogger,
+    options: { sources: [krPressSource] },
+  });
+
+  try {
+    const stats = await useCase.executeTick(0);
+    assert.equal(stats.authPaused, true);
+    assert.equal(alerts.length, 1);
+    assert.equal(repo.getPendingArticles(10).length, 1);
+  } finally {
+    repo.close();
+  }
+});
