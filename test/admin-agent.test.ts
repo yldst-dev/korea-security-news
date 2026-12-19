@@ -6,6 +6,7 @@ import test from 'node:test';
 import { AdminAgentUseCase } from '../src/application/admin-agent.usecase.js';
 import { SyncNewsUseCase } from '../src/application/sync-news.usecase.js';
 import type {
+  AgentProgressSink,
   AgentTurnResponse,
   ResponsesInputItem,
   ResponsesToolDefinition,
@@ -276,4 +277,169 @@ test('TelegramAdminPoller strictly ignores unauthorized chat IDs', async () => {
   assert.equal(handlerCalls, 1);
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0]?.chat_id, '777000111');
+});
+
+test('parseCodexSseResponse streams progressive text deltas via callback', async () => {
+  const deltas: string[] = [];
+  const stream = makeStream([
+    'data: {"type":"response.output_text.delta","delta":"보안 "}\n\n',
+    'data: {"type":"response.output_text.delta","delta":"뉴스 "}\n\n',
+    'data: {"type":"response.output_text.delta","delta":"요약입니다."}\n\n',
+    'data: {"type":"response.completed","response":{"output":[]}}\n\n',
+  ]);
+
+  const res = await parseCodexSseResponse(stream, (acc) => deltas.push(acc));
+  assert.equal(res.text, '보안 뉴스 요약입니다.');
+  assert.deepEqual(deltas, ['보안 ', '보안 뉴스 ', '보안 뉴스 요약입니다.']);
+});
+
+test('TelegramAdminPoller streams native sendMessageDraft with HTML and persists final HTML message', async () => {
+  let typingCalls = 0;
+  const drafts: Array<{ draftId: number; text: string; parseMode: string | undefined }> = [];
+  const finalMessages: Array<{ text: string; parseMode: string | undefined }> = [];
+
+  const fakeAgent = {
+    handleMessage: async (
+      _sessionId: string,
+      _text: string,
+      progress?: AgentProgressSink,
+    ): Promise<string> => {
+      progress?.onStatus('**크롤링을 시작했습니다...**');
+      await new Promise((r) => setTimeout(r, 30));
+      progress?.onStatus('**수집 진행 중** (10/21 출처)...');
+      await new Promise((r) => setTimeout(r, 30));
+      progress?.onTextDelta('**1. 테스트 사건**\n[원문](https://example.com/1)');
+      await new Promise((r) => setTimeout(r, 30));
+      return '**1. 테스트 사건**\n- **핵심 조치** 필요\n[원문](https://example.com/1)';
+    },
+  } as unknown as AdminAgentUseCase;
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    if (url.includes('sendChatAction')) {
+      typingCalls += 1;
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
+    if (url.includes('sendMessageDraft')) {
+      drafts.push({
+        draftId: Number(body.draft_id),
+        text: String(body.text),
+        parseMode: typeof body.parse_mode === 'string' ? body.parse_mode : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
+    if (url.includes('sendMessage')) {
+      finalMessages.push({
+        text: String(body.text),
+        parseMode: typeof body.parse_mode === 'string' ? body.parse_mode : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const poller = new TelegramAdminPoller({
+    botToken: '123:secret',
+    adminChatId: '777000111',
+    adminAgent: fakeAgent,
+    logger: silentLogger,
+    fetchFn: fakeFetch,
+    typingIntervalMs: 25,
+    draftThrottleMs: 15,
+    editThrottleMs: 15,
+  });
+
+  await poller.processUpdate({
+    update_id: 100,
+    message: {
+      message_id: 50,
+      chat: { id: 777000111, type: 'private' },
+      text: '/crawl',
+    },
+  });
+
+  const typingAfterFinish = typingCalls;
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.ok(typingAfterFinish >= 3);
+  assert.equal(typingCalls, typingAfterFinish);
+  assert.ok(drafts.length >= 2);
+  assert.equal(drafts.every((d) => d.draftId > 0 && d.draftId === drafts[0]?.draftId), true);
+  assert.equal(drafts.every((d) => d.parseMode === 'HTML'), true);
+  assert.match(drafts[0]?.text ?? '', /<b>크롤링을 시작했습니다\.\.\.<\/b>/);
+  assert.equal(finalMessages.length, 1);
+  assert.equal(finalMessages[0]?.parseMode, 'HTML');
+  assert.match(finalMessages[0]?.text ?? '', /<b>1\. 테스트 사건<\/b>/);
+  assert.match(finalMessages[0]?.text ?? '', /<a href="https:\/\/example\.com\/1">원문<\/a>/);
+});
+
+test('TelegramAdminPoller falls back to editMessageText with HTML when sendMessageDraft is unsupported', async () => {
+  const sentTexts: string[] = [];
+  const editedTexts: Array<{ messageId: number; text: string; parseMode: string | undefined }> = [];
+
+  const fakeAgent = {
+    handleMessage: async (
+      _sessionId: string,
+      _text: string,
+      progress?: AgentProgressSink,
+    ): Promise<string> => {
+      progress?.onStatus('**크롤링 시작**');
+      await new Promise((r) => setTimeout(r, 30));
+      progress?.onStatus('**수집 중**');
+      await new Promise((r) => setTimeout(r, 30));
+      return '**최종 완료**';
+    },
+  } as unknown as AdminAgentUseCase;
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    if (url.includes('sendChatAction')) {
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
+    if (url.includes('sendMessageDraft')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url.includes('sendMessage')) {
+      sentTexts.push(String(body.text));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 888 } }), { status: 200 });
+    }
+    if (url.includes('editMessageText')) {
+      editedTexts.push({
+        messageId: Number(body.message_id),
+        text: String(body.text),
+        parseMode: typeof body.parse_mode === 'string' ? body.parse_mode : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 888 } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const poller = new TelegramAdminPoller({
+    botToken: '123:secret',
+    adminChatId: '777000111',
+    adminAgent: fakeAgent,
+    logger: silentLogger,
+    fetchFn: fakeFetch,
+    typingIntervalMs: 25,
+    draftThrottleMs: 15,
+    editThrottleMs: 15,
+  });
+
+  await poller.processUpdate({
+    update_id: 101,
+    message: {
+      message_id: 51,
+      chat: { id: 777000111, type: 'private' },
+      text: '/crawl',
+    },
+  });
+
+  assert.equal(sentTexts.length, 1);
+  assert.equal(sentTexts[0], '<b>크롤링 시작</b>');
+  assert.ok(editedTexts.length >= 1);
+  assert.equal(editedTexts[editedTexts.length - 1]?.messageId, 888);
+  assert.equal(editedTexts[editedTexts.length - 1]?.text, '<b>최종 완료</b>');
+  assert.equal(editedTexts[editedTexts.length - 1]?.parseMode, 'HTML');
 });

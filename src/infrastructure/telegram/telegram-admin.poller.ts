@@ -1,8 +1,16 @@
 import type { AdminAgentUseCase } from '../../application/admin-agent.usecase.js';
+import type { AgentProgressSink } from '../../domain/agent-types.js';
 import type { Logger } from '../../domain/ports.js';
+import {
+  markdownToTelegramHtml,
+  splitMarkdownForTelegram,
+} from './telegram-markdown.js';
 
 const POLL_TIMEOUT_SECONDS = 25;
-const MAX_MESSAGE_LENGTH = 3900;
+const MAX_PREVIEW_CHARS = 3500;
+const DEFAULT_TYPING_INTERVAL_MS = 4000;
+const DEFAULT_DRAFT_THROTTLE_MS = 250;
+const DEFAULT_EDIT_THROTTLE_MS = 900;
 
 interface TelegramUpdate {
   update_id: number;
@@ -16,24 +24,217 @@ interface TelegramUpdate {
   };
 }
 
-function splitMessage(text: string): string[] {
-  if (text.length <= MAX_MESSAGE_LENGTH) {
-    return [text];
+function formatStreamingPreview(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_PREVIEW_CHARS) {
+    return trimmed;
   }
-  const chunks: string[] = [];
-  let remaining = text;
-  while (remaining.length > MAX_MESSAGE_LENGTH) {
-    let cut = remaining.lastIndexOf('\n', MAX_MESSAGE_LENGTH);
-    if (cut < MAX_MESSAGE_LENGTH / 2) {
-      cut = MAX_MESSAGE_LENGTH;
+  return `${trimmed.slice(0, MAX_PREVIEW_CHARS - 4)}...`;
+}
+
+class LiveReplySession {
+  private readonly replyToMessageId: number;
+  private readonly draftId: number;
+  private readonly typingIntervalMs: number;
+  private readonly draftThrottleMs: number;
+  private readonly editThrottleMs: number;
+  private readonly sendTyping: () => Promise<void>;
+  private readonly sendDraft: (
+    draftId: number,
+    markdownText: string,
+  ) => Promise<{ ok: boolean; unsupported?: boolean; retryAfterSec?: number }>;
+  private readonly sendNewMessage: (markdownText: string, replyTo: number) => Promise<number>;
+  private readonly editExistingMessage: (
+    messageId: number,
+    markdownText: string,
+  ) => Promise<{ ok: boolean; retryAfterSec?: number }>;
+
+  private typingTimer: NodeJS.Timeout | null = null;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private draftSupported = true;
+  private liveMessageId: number | null = null;
+  private lastSentText = '';
+  private pendingText: string | null = null;
+  private flushing = false;
+  private inFlight: Promise<void> = Promise.resolve();
+  private nextAllowedUpdateAt = 0;
+  private closed = false;
+
+  constructor(params: {
+    replyToMessageId: number;
+    draftId: number;
+    typingIntervalMs: number;
+    draftThrottleMs: number;
+    editThrottleMs: number;
+    sendTyping: () => Promise<void>;
+    sendDraft: (
+      draftId: number,
+      markdownText: string,
+    ) => Promise<{ ok: boolean; unsupported?: boolean; retryAfterSec?: number }>;
+    sendNewMessage: (markdownText: string, replyTo: number) => Promise<number>;
+    editExistingMessage: (
+      messageId: number,
+      markdownText: string,
+    ) => Promise<{ ok: boolean; retryAfterSec?: number }>;
+  }) {
+    this.replyToMessageId = params.replyToMessageId;
+    this.draftId = params.draftId;
+    this.typingIntervalMs = params.typingIntervalMs;
+    this.draftThrottleMs = params.draftThrottleMs;
+    this.editThrottleMs = params.editThrottleMs;
+    this.sendTyping = params.sendTyping;
+    this.sendDraft = params.sendDraft;
+    this.sendNewMessage = params.sendNewMessage;
+    this.editExistingMessage = params.editExistingMessage;
+  }
+
+  startTypingLoop(): void {
+    void this.sendTyping();
+    this.typingTimer = setInterval(() => {
+      if (!this.closed) {
+        void this.sendTyping();
+      }
+    }, this.typingIntervalMs);
+  }
+
+  createSink(): AgentProgressSink {
+    return {
+      onStatus: (statusText) => {
+        this.scheduleUpdate(statusText);
+      },
+      onTextDelta: (accumulatedText) => {
+        this.scheduleUpdate(accumulatedText);
+      },
+    };
+  }
+
+  private scheduleUpdate(rawText: string): void {
+    if (this.closed) {
+      return;
     }
-    chunks.push(remaining.slice(0, cut).trim());
-    remaining = remaining.slice(cut).trim();
+    const preview = formatStreamingPreview(rawText);
+    if (!preview || preview === this.lastSentText) {
+      return;
+    }
+    this.pendingText = preview;
+    this.scheduleFlushIfNeeded();
   }
-  if (remaining) {
-    chunks.push(remaining);
+
+  private scheduleFlushIfNeeded(): void {
+    if (this.closed || !this.pendingText || this.flushing || this.flushTimer) {
+      return;
+    }
+
+    const waitMs = Math.max(0, this.nextAllowedUpdateAt - Date.now());
+    if (waitMs > 0) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        this.scheduleFlushIfNeeded();
+      }, waitMs);
+      return;
+    }
+
+    this.flushing = true;
+    this.inFlight = this.flushOnce()
+      .catch(() => {})
+      .finally(() => {
+        this.flushing = false;
+        this.scheduleFlushIfNeeded();
+      });
   }
-  return chunks;
+
+  private async flushOnce(): Promise<void> {
+    if (this.closed || !this.pendingText) {
+      return;
+    }
+    const textToSend = this.pendingText;
+    this.pendingText = null;
+    if (textToSend === this.lastSentText) {
+      return;
+    }
+
+    if (this.draftSupported && this.liveMessageId === null) {
+      const draftRes = await this.sendDraft(this.draftId, textToSend);
+      if (draftRes.ok) {
+        this.lastSentText = textToSend;
+        this.nextAllowedUpdateAt = Date.now() + this.draftThrottleMs;
+        return;
+      }
+      if (draftRes.retryAfterSec) {
+        this.nextAllowedUpdateAt = Date.now() + draftRes.retryAfterSec * 1000;
+        return;
+      }
+      if (draftRes.unsupported) {
+        this.draftSupported = false;
+      }
+    }
+
+    if (this.liveMessageId === null) {
+      this.liveMessageId = await this.sendNewMessage(textToSend, this.replyToMessageId);
+      this.lastSentText = textToSend;
+      this.nextAllowedUpdateAt = Date.now() + this.editThrottleMs;
+      if (!this.closed) {
+        void this.sendTyping();
+      }
+      return;
+    }
+
+    const editRes = await this.editExistingMessage(this.liveMessageId, textToSend);
+    if (editRes.ok) {
+      this.lastSentText = textToSend;
+      this.nextAllowedUpdateAt = Date.now() + this.editThrottleMs;
+      if (!this.closed) {
+        void this.sendTyping();
+      }
+    } else if (editRes.retryAfterSec) {
+      this.nextAllowedUpdateAt = Date.now() + editRes.retryAfterSec * 1000;
+    }
+  }
+
+  async finalize(finalText: string): Promise<void> {
+    this.stopTimers();
+    this.closed = true;
+    await this.inFlight;
+
+    const chunks = splitMarkdownForTelegram(finalText, MAX_PREVIEW_CHARS);
+    const firstChunk = chunks[0];
+    if (!firstChunk) {
+      return;
+    }
+
+    if (this.liveMessageId !== null) {
+      if (firstChunk !== this.lastSentText) {
+        const res = await this.editExistingMessage(this.liveMessageId, firstChunk);
+        if (!res.ok) {
+          await this.sendNewMessage(firstChunk, this.replyToMessageId);
+        }
+      }
+      for (const extra of chunks.slice(1)) {
+        await this.sendNewMessage(extra, this.replyToMessageId);
+      }
+      return;
+    }
+
+    for (const chunk of chunks) {
+      await this.sendNewMessage(chunk, this.replyToMessageId);
+    }
+  }
+
+  dispose(): void {
+    this.closed = true;
+    this.stopTimers();
+  }
+
+  private stopTimers(): void {
+    if (this.typingTimer) {
+      clearInterval(this.typingTimer);
+      this.typingTimer = null;
+    }
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
 }
 
 export class TelegramAdminPoller {
@@ -42,9 +243,13 @@ export class TelegramAdminPoller {
   private readonly adminAgent: AdminAgentUseCase;
   private readonly logger: Logger;
   private readonly fetchFn: typeof fetch;
+  private readonly typingIntervalMs: number;
+  private readonly draftThrottleMs: number;
+  private readonly editThrottleMs: number;
   private abortController: AbortController | null = null;
   private running = false;
   private offset = 0;
+  private nextDraftId = 1;
 
   constructor(options: {
     botToken: string;
@@ -52,12 +257,18 @@ export class TelegramAdminPoller {
     adminAgent: AdminAgentUseCase;
     logger: Logger;
     fetchFn?: typeof fetch;
+    typingIntervalMs?: number;
+    draftThrottleMs?: number;
+    editThrottleMs?: number;
   }) {
     this.botToken = options.botToken;
     this.adminChatId = options.adminChatId;
     this.adminAgent = options.adminAgent;
     this.logger = options.logger;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
+    this.draftThrottleMs = options.draftThrottleMs ?? DEFAULT_DRAFT_THROTTLE_MS;
+    this.editThrottleMs = options.editThrottleMs ?? DEFAULT_EDIT_THROTTLE_MS;
   }
 
   async start(): Promise<void> {
@@ -106,20 +317,36 @@ export class TelegramAdminPoller {
       return;
     }
 
-    await this.sendTypingAction();
+    const draftId = this.allocateDraftId();
+    const session = new LiveReplySession({
+      replyToMessageId: message.message_id,
+      draftId,
+      typingIntervalMs: this.typingIntervalMs,
+      draftThrottleMs: this.draftThrottleMs,
+      editThrottleMs: this.editThrottleMs,
+      sendTyping: () => this.sendTypingAction(),
+      sendDraft: (id, text) => this.sendMessageDraft(id, text),
+      sendNewMessage: (text, replyTo) => this.sendReply(text, replyTo),
+      editExistingMessage: (messageId, text) => this.editReply(messageId, text),
+    });
 
-    const reply = await this.adminAgent.handleMessage(
-      `admin:${this.adminChatId}`,
-      message.text,
-    );
-
-    if (!reply) {
-      return;
+    session.startTypingLoop();
+    try {
+      const reply = await this.adminAgent.handleMessage(
+        `admin:${this.adminChatId}`,
+        message.text,
+        session.createSink(),
+      );
+      await session.finalize(reply);
+    } finally {
+      session.dispose();
     }
+  }
 
-    for (const chunk of splitMessage(reply)) {
-      await this.sendReply(chunk, message.message_id);
-    }
+  private allocateDraftId(): number {
+    const id = this.nextDraftId;
+    this.nextDraftId = (this.nextDraftId % 2_000_000_000) + 1;
+    return id;
   }
 
   private async fetchUpdates(): Promise<TelegramUpdate[]> {
@@ -195,24 +422,164 @@ export class TelegramAdminPoller {
     }
   }
 
-  private async sendReply(text: string, replyToMessageId: number): Promise<void> {
-    const res = await this.fetchFn(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
+  private async sendMessageDraft(
+    draftId: number,
+    markdownText: string,
+  ): Promise<{ ok: boolean; unsupported?: boolean; retryAfterSec?: number }> {
+    const html = markdownToTelegramHtml(markdownText);
+    try {
+      const res = await this.fetchFn(
+        `https://api.telegram.org/bot${this.botToken}/sendMessageDraft`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: this.adminChatId,
+            draft_id: draftId,
+            text: html,
+            parse_mode: 'HTML',
+          }),
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+
+      if (res.ok) {
+        return { ok: true };
+      }
+
+      if (res.status === 429) {
+        const body = (await res.json().catch(() => ({}))) as {
+          parameters?: { retry_after?: number };
+        };
+        return { ok: false, retryAfterSec: body.parameters?.retry_after ?? 2 };
+      }
+
+      if (res.status === 404) {
+        return { ok: false, unsupported: true };
+      }
+
+      const plainRes = await this.fetchFn(
+        `https://api.telegram.org/bot${this.botToken}/sendMessageDraft`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: this.adminChatId,
+            draft_id: draftId,
+            text: markdownText,
+          }),
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+
+      if (plainRes.ok) {
+        return { ok: true };
+      }
+
+      return { ok: false, unsupported: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  private async sendReply(markdownText: string, replyToMessageId: number): Promise<number> {
+    const html = markdownToTelegramHtml(markdownText);
+    const basePayload = {
+      chat_id: this.adminChatId,
+      link_preview_options: { is_disabled: true },
+      reply_parameters: {
+        message_id: replyToMessageId,
+        allow_sending_without_reply: true,
+      },
+    };
+
+    let res = await this.fetchFn(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        chat_id: this.adminChatId,
-        text,
-        link_preview_options: { is_disabled: true },
-        reply_parameters: {
-          message_id: replyToMessageId,
-          allow_sending_without_reply: true,
-        },
+        ...basePayload,
+        text: html,
+        parse_mode: 'HTML',
       }),
       signal: AbortSignal.timeout(10_000),
     });
 
+    if (res.status === 400) {
+      res = await this.fetchFn(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...basePayload,
+          text: markdownText,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+    }
+
     if (!res.ok) {
       throw new Error(`Telegram admin reply failed with HTTP ${res.status}`);
+    }
+
+    const payload = (await res.json()) as { result?: { message_id?: number } };
+    return payload.result?.message_id ?? 0;
+  }
+
+  private async editReply(
+    messageId: number,
+    markdownText: string,
+  ): Promise<{ ok: boolean; retryAfterSec?: number }> {
+    const html = markdownToTelegramHtml(markdownText);
+    try {
+      let res = await this.fetchFn(
+        `https://api.telegram.org/bot${this.botToken}/editMessageText`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: this.adminChatId,
+            message_id: messageId,
+            text: html,
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true },
+          }),
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+
+      if (res.status === 400) {
+        res = await this.fetchFn(
+          `https://api.telegram.org/bot${this.botToken}/editMessageText`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: this.adminChatId,
+              message_id: messageId,
+              text: markdownText,
+              link_preview_options: { is_disabled: true },
+            }),
+            signal: AbortSignal.timeout(10_000),
+          },
+        );
+      }
+
+      if (res.ok) {
+        return { ok: true };
+      }
+
+      if (res.status === 429) {
+        const body = (await res.json().catch(() => ({}))) as {
+          parameters?: { retry_after?: number };
+        };
+        return {
+          ok: false,
+          retryAfterSec: body.parameters?.retry_after ?? 2,
+        };
+      }
+
+      return { ok: false };
+    } catch {
+      return { ok: false };
     }
   }
 

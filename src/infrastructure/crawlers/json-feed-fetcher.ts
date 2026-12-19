@@ -1,3 +1,4 @@
+import { isWithinFreshnessWindow, parseKoreanOrIsoDate } from '../../domain/dates.js';
 import type { RawFeedItem, SourceConfig, SourceSyncState } from '../../domain/entities.js';
 import type { FetchResult, SourceFetcher } from '../../domain/ports.js';
 import { safeFetchText } from '../http/safe-fetch.js';
@@ -50,6 +51,12 @@ async function fetchEpssScore(cve: string): Promise<string | null> {
 }
 
 export class JsonFeedSourceFetcher implements SourceFetcher {
+  private readonly maxArticleAgeHours: number;
+
+  constructor(maxArticleAgeHours: number = 24) {
+    this.maxArticleAgeHours = maxArticleAgeHours;
+  }
+
   canHandle(source: SourceConfig): boolean {
     return source.kind === 'cisa-kev' || source.kind === 'ransomware-kr';
   }
@@ -72,14 +79,13 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
 
     if (source.kind === 'cisa-kev') {
       const payload = JSON.parse(res.text) as { vulnerabilities?: CisaKevEntry[] };
-      const cutoffMs = Date.now() - 7 * 86400 * 1000;
       const recent = (payload.vulnerabilities ?? [])
         .filter((v) => {
           if (!v.cveID || !v.dateAdded) {
             return false;
           }
-          const ts = Date.parse(v.dateAdded);
-          return !Number.isNaN(ts) && ts >= cutoffMs;
+          const iso = parseKoreanOrIsoDate(v.dateAdded);
+          return iso !== null && isWithinFreshnessWindow(iso, this.maxArticleAgeHours);
         })
         .slice(0, 15);
 
@@ -106,7 +112,9 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
           url: `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}`,
           title,
           snippet: parts.join('\n'),
-          publishedAt: entry.dateAdded ? new Date(entry.dateAdded).toISOString() : new Date().toISOString(),
+          publishedAt:
+            (entry.dateAdded ? parseKoreanOrIsoDate(entry.dateAdded) : null) ??
+            new Date().toISOString(),
         });
       }
 
@@ -119,15 +127,14 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
     }
 
     const entries = JSON.parse(res.text) as RansomwareVictimEntry[];
-    const cutoffMs = Date.now() - 14 * 86400 * 1000;
     const items: RawFeedItem[] = [];
 
     for (const entry of (Array.isArray(entries) ? entries : []).slice(0, 20)) {
       const victim = (entry.victim ?? entry.post_title ?? '').trim();
       const group = (entry.group ?? entry.group_name ?? 'unknown').trim();
       const discoveredRaw = entry.discovered ?? entry.published ?? '';
-      const ts = discoveredRaw ? Date.parse(discoveredRaw) : Date.now();
-      if (!victim || (!Number.isNaN(ts) && ts < cutoffMs)) {
+      const iso = discoveredRaw ? parseKoreanOrIsoDate(discoveredRaw) : null;
+      if (!victim || (iso && !isWithinFreshnessWindow(iso, this.maxArticleAgeHours))) {
         continue;
       }
 
@@ -151,7 +158,7 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
         url: keyUrl,
         title: `[다크웹 주장] ${group} 랜섬웨어, 한국 ${victim} 공격 주장`,
         snippet,
-        publishedAt: Number.isNaN(ts) ? new Date().toISOString() : new Date(ts).toISOString(),
+        publishedAt: iso ?? new Date().toISOString(),
       });
     }
 

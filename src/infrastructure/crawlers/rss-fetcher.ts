@@ -1,4 +1,5 @@
 import { XMLParser } from 'fast-xml-parser';
+import { parseKoreanOrIsoDate } from '../../domain/dates.js';
 import type { RawFeedItem, SourceConfig, SourceSyncState } from '../../domain/entities.js';
 import type { FetchResult, SourceFetcher } from '../../domain/ports.js';
 import { safeFetchText } from '../http/safe-fetch.js';
@@ -70,8 +71,7 @@ function toIsoDate(raw: unknown): string {
   if (!text) {
     return new Date().toISOString();
   }
-  const timestamp = Date.parse(text);
-  return Number.isNaN(timestamp) ? new Date().toISOString() : new Date(timestamp).toISOString();
+  return parseKoreanOrIsoDate(text) ?? new Date().toISOString();
 }
 
 export class RssSourceFetcher implements SourceFetcher {

@@ -1,9 +1,10 @@
 import { load } from 'cheerio';
+import { extractDateFromText } from '../../domain/dates.js';
 import type { RawFeedItem, SourceConfig, SourceSyncState } from '../../domain/entities.js';
 import type { FetchResult, SourceFetcher } from '../../domain/ports.js';
 import { safeFetchText } from '../http/safe-fetch.js';
 
-const MAX_BOARD_ITEMS = 15;
+const MAX_BOARD_ITEMS = 20;
 
 export class HtmlBoardSourceFetcher implements SourceFetcher {
   canHandle(source: SourceConfig): boolean {
@@ -17,7 +18,12 @@ export class HtmlBoardSourceFetcher implements SourceFetcher {
     const seen = new Set<string>();
     const items: RawFeedItem[] = [];
 
-    const addItem = (rawHref: string | undefined, rawTitle: string, snippet = ''): void => {
+    const addItem = (
+      rawHref: string | undefined,
+      rawTitle: string,
+      publishedAt: string | null = null,
+      snippet = '',
+    ): void => {
       if (!rawHref || items.length >= MAX_BOARD_ITEMS) {
         return;
       }
@@ -43,38 +49,45 @@ export class HtmlBoardSourceFetcher implements SourceFetcher {
         url: fullUrl,
         title,
         snippet: snippet.replace(/\s+/g, ' ').trim(),
-        publishedAt: nowIso,
+        publishedAt: publishedAt ?? nowIso,
       });
     };
 
     if (source.id === 'boho-board') {
-      $('table tbody tr a, .board_list a').each((_i, el) => {
-        const href = $(el).attr('href');
-        if (href && href.includes('view.do')) {
-          addItem(href, $(el).text());
+      $('table tbody tr').each((_i, row) => {
+        const link = $(row).find('a[href*="view.do"]').first();
+        const href = link.attr('href');
+        if (href) {
+          const rowDate = extractDateFromText($(row).text());
+          addItem(href, link.text(), rowDate);
         }
       });
     } else if (source.id === 'pipc-board') {
-      $('table tbody tr a, .board-list a').each((_i, el) => {
-        const href = $(el).attr('href');
-        const onclick = $(el).attr('onclick') ?? '';
+      $('table tbody tr').each((_i, row) => {
+        const link = $(row).find('a').first();
+        const href = link.attr('href');
+        const onclick = link.attr('onclick') ?? '';
+        const rowDate = extractDateFromText($(row).text());
         if (href && href.includes('selectBoardArticle')) {
-          addItem(href, $(el).text());
+          addItem(href, link.text(), rowDate);
         } else {
-          const idMatch = /fn_egov_inqire_notice\(['"]?(\d+)['"]?\)/.exec(onclick) ??
+          const idMatch =
+            /fn_egov_inqire_notice\(['"]?(\d+)['"]?\)/.exec(onclick) ??
             /['"](\d{4,})['"]/.exec(onclick);
           if (idMatch?.[1]) {
             const viewUrl = `https://www.pipc.go.kr/np/cop/bbs/selectBoardArticle.do?bbsId=BS074&mCode=C020010000&nttId=${idMatch[1]}`;
-            addItem(viewUrl, $(el).text());
+            addItem(viewUrl, link.text(), rowDate);
           }
         }
       });
     } else if (source.id === 'zdnet-kr-sec') {
-      $('.news_box a, .assetText a, .newsPost a').each((_i, el) => {
-        const href = $(el).attr('href');
-        if (href && href.includes('/view/?no=')) {
-          const heading = $(el).find('h3, h2').first().text() || $(el).text();
-          addItem(href, heading);
+      $('.news_box .newsPost, .news_box li').each((_i, post) => {
+        const link = $(post).find('a[href*="/view/?no="]').first();
+        const href = link.attr('href');
+        if (href) {
+          const heading = $(post).find('h3, h2').first().text() || link.text();
+          const rowDate = extractDateFromText($(post).text());
+          addItem(href, heading, rowDate);
         }
       });
     } else {
@@ -82,7 +95,7 @@ export class HtmlBoardSourceFetcher implements SourceFetcher {
         const href = $(el).attr('href');
         const text = $(el).text().trim();
         if (href && text.length >= 12) {
-          addItem(href, text);
+          addItem(href, text, null);
         }
       });
     }

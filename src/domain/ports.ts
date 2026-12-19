@@ -37,6 +37,7 @@ export interface BodyExtractor {
     readonly canonicalUrl: string;
     readonly title: string;
     readonly body: string;
+    readonly publishedAt?: string | null;
   }>;
 }
 
@@ -51,6 +52,7 @@ export interface AgentLlmClient {
     readonly instructions: string;
     readonly input: readonly ResponsesInputItem[];
     readonly tools: readonly ResponsesToolDefinition[];
+    readonly onTextDelta?: (accumulatedText: string) => void;
   }): Promise<AgentTurnResponse>;
 }
 

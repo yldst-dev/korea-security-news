@@ -1,4 +1,5 @@
 import type {
+  AgentProgressSink,
   MemoryFileKey,
   ResponsesInputItem,
   ResponsesToolDefinition,
@@ -22,6 +23,18 @@ import type { SyncNewsUseCase, SyncTickStats } from './sync-news.usecase.js';
 
 const MAX_TOOL_ITERATIONS = 6;
 const SESSION_HISTORY_LIMIT = 12;
+
+const TOOL_LABELS: Record<string, string> = {
+  crawl_now: '보안 뉴스 즉시 크롤링',
+  search_incidents: '저장된 보안 사건 검색',
+  get_recent_incidents: '최근 보안 사건 조회',
+  get_incident_detail: '사건 원문 상세 조회',
+  list_sources: '수집 출처 상태 확인',
+  publish_incident_to_channel: '공개 채널에 사건 발행',
+  read_memory: '장기 메모리 조회',
+  update_user_profile: '개인화 프로필(USER.md) 갱신',
+  update_memory: '운영 메모리(MEMORY.md) 기록',
+};
 
 const AGENT_TOOLS: readonly ResponsesToolDefinition[] = [
   {
@@ -160,7 +173,7 @@ function formatCrawlStats(stats: SyncTickStats, scopeLabel: string): string {
   const lines = [
     `[즉시 크롤링 완료: ${scopeLabel}]`,
     `- 점검 출처: ${stats.sourcesPolled}개`,
-    `- 수집 항목: ${stats.itemsFetched}건 (신규 대기열 ${stats.articlesQueued}건, 중복 제외 ${stats.duplicatesSkipped}건)`,
+    `- 수집 항목: ${stats.itemsFetched}건 (신규 대기열 ${stats.articlesQueued}건, 중복 제외 ${stats.duplicatesSkipped}건, 기간 경과 제외 ${stats.staleSkipped}건)`,
     `- LLM 분석: ${stats.articlesAnalyzed}건`,
     `- 공개 채널 발송: ${stats.messagesSent}건`,
     `- 미확인 다크웹 보류: ${stats.heldUnverified}건`,
@@ -218,20 +231,28 @@ export class AdminAgentUseCase {
     this.logger = deps.logger;
   }
 
-  async handleMessage(sessionId: string, rawText: string): Promise<string> {
+  async handleMessage(
+    sessionId: string,
+    rawText: string,
+    progress?: AgentProgressSink,
+  ): Promise<string> {
     const text = rawText.trim();
     if (!text) {
       return '';
     }
 
     if (text.startsWith('/')) {
-      return this.handleSlashCommand(sessionId, text);
+      return this.handleSlashCommand(sessionId, text, progress);
     }
 
-    return this.handleAgentConversation(sessionId, text);
+    return this.handleAgentConversation(sessionId, text, progress);
   }
 
-  private async handleSlashCommand(sessionId: string, text: string): Promise<string> {
+  private async handleSlashCommand(
+    sessionId: string,
+    text: string,
+    progress?: AgentProgressSink,
+  ): Promise<string> {
     const parts = text.split(/\s+/);
     const rawCmd = (parts[0] ?? '').toLowerCase();
     const cmd = rawCmd.includes('@') ? (rawCmd.split('@')[0] ?? rawCmd) : rawCmd;
@@ -264,20 +285,24 @@ export class AdminAgentUseCase {
     }
 
     if (cmd === '/crawl' || cmd === '/now') {
+      const onStatus = (statusText: string): void => {
+        progress?.onStatus(statusText);
+      };
       if (args.length > 0) {
         const validIds = new Set(this.sources.map((s) => s.id));
         const unknown = args.filter((id) => !validIds.has(id));
         if (unknown.length > 0) {
           return `알 수 없는 출처 ID입니다: ${unknown.join(', ')}\n/sources 명령으로 출처 ID를 확인해 주세요.`;
         }
-        const stats = await this.syncNewsUseCase.executeNow(args);
+        const stats = await this.syncNewsUseCase.executeNow(args, onStatus);
         return formatCrawlStats(stats, args.join(', '));
       }
-      const stats = await this.syncNewsUseCase.executeNow();
+      const stats = await this.syncNewsUseCase.executeNow(undefined, onStatus);
       return formatCrawlStats(stats, '전체 출처');
     }
 
     if (cmd === '/status') {
+      progress?.onStatus('게이트웨이와 수집 출처 상태를 확인하고 있습니다...');
       const health = await this.agentLlm.healthCheck();
       const states = this.repository.listSourceStates();
       const failing = states.filter((s) => s.failCount > 0);
@@ -334,7 +359,11 @@ export class AdminAgentUseCase {
     return `지원하지 않는 명령어입니다: ${cmd}\n/help 로 사용 가능한 명령어를 확인해 주세요.`;
   }
 
-  private async handleAgentConversation(sessionId: string, userText: string): Promise<string> {
+  private async handleAgentConversation(
+    sessionId: string,
+    userText: string,
+    progress?: AgentProgressSink,
+  ): Promise<string> {
     const snapshot = this.memoryStore.getSnapshot();
     const kstNow = new Date(Date.now() + 9 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
     const sourceIds = this.sources.map((s) => s.id).join(', ');
@@ -364,6 +393,20 @@ export class AdminAgentUseCase {
       { role: 'user', content: userText },
     ];
 
+    const completedSteps: string[] = [];
+    const emitTrace = (activeLine?: string): void => {
+      const lines = ['[진행 상황]'];
+      for (const done of completedSteps) {
+        lines.push(`- [완료] ${done}`);
+      }
+      if (activeLine) {
+        lines.push(`- [진행 중] ${activeLine}`);
+      }
+      progress?.onStatus(lines.join('\n'));
+    };
+
+    emitTrace('요청을 분석하고 있습니다...');
+
     try {
       let finalText = '';
 
@@ -372,6 +415,9 @@ export class AdminAgentUseCase {
           instructions,
           input,
           tools: AGENT_TOOLS,
+          onTextDelta: (accumulated) => {
+            progress?.onTextDelta(accumulated);
+          },
         });
 
         if (turn.toolCalls.length === 0) {
@@ -380,6 +426,9 @@ export class AdminAgentUseCase {
         }
 
         for (const call of turn.toolCalls) {
+          const label = TOOL_LABELS[call.name] ?? call.name;
+          emitTrace(`${label}...`);
+
           input.push({
             type: 'function_call',
             call_id: call.callId,
@@ -387,7 +436,13 @@ export class AdminAgentUseCase {
             arguments: call.argumentsJson,
           });
 
-          const toolOutput = await this.executeTool(call.name, call.argumentsJson);
+          const toolOutput = await this.executeTool(call.name, call.argumentsJson, (subStatus) => {
+            emitTrace(`${label} · ${subStatus}`);
+          });
+
+          completedSteps.push(label);
+          emitTrace('결과를 정리하고 있습니다...');
+
           input.push({
             type: 'function_call_output',
             call_id: call.callId,
@@ -416,7 +471,11 @@ export class AdminAgentUseCase {
     }
   }
 
-  private async executeTool(name: string, rawArgsJson: string): Promise<unknown> {
+  private async executeTool(
+    name: string,
+    rawArgsJson: string,
+    onSubProgress?: (statusText: string) => void,
+  ): Promise<unknown> {
     let args: Record<string, unknown> = {};
     try {
       const parsed = JSON.parse(rawArgsJson || '{}') as unknown;
@@ -438,7 +497,7 @@ export class AdminAgentUseCase {
       if (invalid.length > 0) {
         return { error: `Unknown sourceIds: ${invalid.join(', ')}` };
       }
-      const stats = await this.syncNewsUseCase.executeNow(requested);
+      const stats = await this.syncNewsUseCase.executeNow(requested, onSubProgress);
       const recent = this.repository.listRecentIncidents(5).map((i) => ({
         id: i.id,
         headline: i.headline,

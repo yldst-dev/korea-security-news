@@ -1,3 +1,4 @@
+import { isWithinFreshnessWindow } from '../domain/dates.js';
 import type { ExtractedArticle, SourceConfig } from '../domain/entities.js';
 import { GatewayAuthError, GatewayTemporaryError } from '../domain/errors.js';
 import {
@@ -28,6 +29,7 @@ export interface SyncNewsOptions {
   readonly maxAnalyzePerTick?: number;
   readonly maxMessagesPerHour?: number;
   readonly crawlConcurrency?: number;
+  readonly maxArticleAgeHours?: number;
   readonly minSeverityKr?: number;
   readonly minSeverityGlobal?: number;
   readonly dryRun?: boolean;
@@ -38,6 +40,7 @@ export interface SyncTickStats {
   readonly itemsFetched: number;
   readonly articlesQueued: number;
   readonly duplicatesSkipped: number;
+  readonly staleSkipped: number;
   readonly articlesAnalyzed: number;
   readonly messagesSent: number;
   readonly heldUnverified: number;
@@ -97,6 +100,7 @@ export class SyncNewsUseCase {
       maxAnalyzePerTick: deps.options.maxAnalyzePerTick ?? 10,
       maxMessagesPerHour: deps.options.maxMessagesPerHour ?? 12,
       crawlConcurrency: deps.options.crawlConcurrency ?? 5,
+      maxArticleAgeHours: deps.options.maxArticleAgeHours ?? 24,
       minSeverityKr: deps.options.minSeverityKr ?? 5,
       minSeverityGlobal: deps.options.minSeverityGlobal ?? 7,
       dryRun: deps.options.dryRun ?? false,
@@ -107,13 +111,17 @@ export class SyncNewsUseCase {
     return this.running;
   }
 
-  async executeNow(sourceIds?: readonly string[]): Promise<SyncTickStats> {
-    return this.executeTick(0, sourceIds);
+  async executeNow(
+    sourceIds?: readonly string[],
+    onProgress?: (statusText: string) => void,
+  ): Promise<SyncTickStats> {
+    return this.executeTick(0, sourceIds, onProgress);
   }
 
   async executeTick(
     tickNumber: number,
     explicitSourceIds?: readonly string[],
+    onProgress?: (statusText: string) => void,
   ): Promise<SyncTickStats> {
     if (this.running) {
       return {
@@ -121,6 +129,7 @@ export class SyncNewsUseCase {
         itemsFetched: 0,
         articlesQueued: 0,
         duplicatesSkipped: 0,
+        staleSkipped: 0,
         articlesAnalyzed: 0,
         messagesSent: 0,
         heldUnverified: 0,
@@ -131,7 +140,7 @@ export class SyncNewsUseCase {
 
     this.running = true;
     try {
-      return await this.runTickInternal(tickNumber, explicitSourceIds);
+      return await this.runTickInternal(tickNumber, explicitSourceIds, onProgress);
     } finally {
       this.running = false;
     }
@@ -140,6 +149,7 @@ export class SyncNewsUseCase {
   private async runTickInternal(
     tickNumber: number,
     explicitSourceIds?: readonly string[],
+    onProgress?: (statusText: string) => void,
   ): Promise<SyncTickStats> {
     const dueSources =
       explicitSourceIds && explicitSourceIds.length > 0
@@ -149,11 +159,16 @@ export class SyncNewsUseCase {
     let itemsFetched = 0;
     let articlesQueued = 0;
     let duplicatesSkipped = 0;
+    let staleSkipped = 0;
+    let completedSources = 0;
+
+    onProgress?.(`크롤링을 시작했습니다 (대상 출처 ${dueSources.length}개)...`);
 
     await runWithConcurrency(dueSources, this.options.crawlConcurrency, async (source) => {
       const fetcher = this.fetchers.find((candidate) => candidate.canHandle(source));
       if (!fetcher) {
         this.logger.warn('No fetcher registered for source', { sourceId: source.id });
+        completedSources += 1;
         return;
       }
 
@@ -189,6 +204,11 @@ export class SyncNewsUseCase {
             continue;
           }
 
+          if (!isWithinFreshnessWindow(item.publishedAt, this.options.maxArticleAgeHours)) {
+            staleSkipped += 1;
+            continue;
+          }
+
           if (
             !passesKeywordPreFilter(
               item.title,
@@ -200,7 +220,12 @@ export class SyncNewsUseCase {
             continue;
           }
 
-          let extractedData: { canonicalUrl: string; title: string; body: string };
+          let extractedData: {
+            canonicalUrl: string;
+            title: string;
+            body: string;
+            publishedAt?: string | null;
+          };
           try {
             extractedData = await this.bodyExtractor.extract(item, source.fetchBody);
           } catch (err) {
@@ -213,6 +238,7 @@ export class SyncNewsUseCase {
               canonicalUrl: preCanonical,
               title: item.title,
               body: item.snippet,
+              publishedAt: null,
             };
           }
 
@@ -224,20 +250,10 @@ export class SyncNewsUseCase {
             continue;
           }
 
+          const finalPublishedAt = extractedData.publishedAt ?? item.publishedAt;
           const finalBody = extractedData.body.trim() || item.snippet.trim();
           const finalTitle = extractedData.title.trim() || item.title.trim();
           if (!finalTitle) {
-            continue;
-          }
-
-          if (
-            !passesKeywordPreFilter(
-              finalTitle,
-              finalBody,
-              item.sourceRegion,
-              source.keywordFilterRequired,
-            )
-          ) {
             continue;
           }
 
@@ -256,10 +272,27 @@ export class SyncNewsUseCase {
             normalizedTitle,
             body: finalBody.slice(0, 12000),
             contentHash,
-            publishedAt: item.publishedAt,
+            publishedAt: finalPublishedAt,
             extractedCves,
             tokens,
           };
+
+          if (!isWithinFreshnessWindow(finalPublishedAt, this.options.maxArticleAgeHours)) {
+            this.repository.insertArticle(article, 'dropped');
+            staleSkipped += 1;
+            continue;
+          }
+
+          if (
+            !passesKeywordPreFilter(
+              finalTitle,
+              finalBody,
+              item.sourceRegion,
+              source.keywordFilterRequired,
+            )
+          ) {
+            continue;
+          }
 
           if (this.repository.hasContentHash(contentHash, 72)) {
             this.repository.insertArticle(article, 'duplicate');
@@ -301,6 +334,11 @@ export class SyncNewsUseCase {
             `[수집 장애] ${source.name} (${source.id}) 출처가 3회 연속 실패했습니다.`,
           );
         }
+      } finally {
+        completedSources += 1;
+        onProgress?.(
+          `수집 진행 중 (${completedSources}/${dueSources.length} 출처 완료 · 수집 ${itemsFetched}건 · 신규 ${articlesQueued}건 · 기간경과 ${staleSkipped}건)...`,
+        );
       }
     });
 
@@ -311,6 +349,9 @@ export class SyncNewsUseCase {
     let authPaused = false;
 
     if (pending.length > 0) {
+      onProgress?.(
+        `수집 완료 (${dueSources.length}개 출처). 대기 기사 ${pending.length}건 LLM 분석을 시작합니다...`,
+      );
       const health = await this.llmAnalyzer.healthCheck();
       if (!health.ok || !health.oauth) {
         authPaused = true;
@@ -345,6 +386,9 @@ export class SyncNewsUseCase {
             const personalization = this.memoryStore?.read('USER');
             const analysis = await this.llmAnalyzer.analyze(record.article, personalization);
             articlesAnalyzed += 1;
+            onProgress?.(
+              `LLM 분석 진행 중 (${articlesAnalyzed}/${pending.length}건 완료 · 발송 ${messagesSent}건)...`,
+            );
 
             const dispatchDecision = decideInitialDispatch(analysis, {
               minSeverityKr: this.options.minSeverityKr,
@@ -492,6 +536,7 @@ export class SyncNewsUseCase {
       itemsFetched,
       articlesQueued,
       duplicatesSkipped,
+      staleSkipped,
       articlesAnalyzed,
       messagesSent,
       heldUnverified,

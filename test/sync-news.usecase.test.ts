@@ -235,3 +235,88 @@ test('SyncNewsUseCase preserves pending articles and alerts once when gateway re
     repo.close();
   }
 });
+
+test('SyncNewsUseCase skips stale feed items and stale extracted articles outside maxArticleAgeHours', async () => {
+  const repo = new SqliteNewsRepository(':memory:');
+  let extractCalls = 0;
+  let analyzeCalls = 0;
+  const oldDateIso = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
+  const freshDateIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+
+  const fetcher: SourceFetcher = {
+    canHandle: () => true,
+    fetch: async () => ({
+      items: [
+        {
+          sourceId: 'boannews-rss',
+          sourceName: '보안뉴스',
+          sourceTier: 'press',
+          sourceRegion: 'KR',
+          url: 'https://www.boannews.com/news/articleView.html?idxno=3001',
+          title: '3일 전 오래된 해킹 기사',
+          snippet: '오래된 기사입니다.',
+          publishedAt: oldDateIso,
+        },
+        {
+          sourceId: 'boannews-rss',
+          sourceName: '보안뉴스',
+          sourceTier: 'press',
+          sourceRegion: 'KR',
+          url: 'https://n.news.naver.com/mnews/article/009/999999',
+          title: '네이버 검색에서 날짜가 추출 후 오래된 것으로 확인되는 기사',
+          snippet: '개인정보 유출 기사',
+          publishedAt: freshDateIso,
+        },
+      ],
+      etag: null,
+      lastModified: null,
+      notModified: false,
+    }),
+  };
+
+  const extractor: BodyExtractor = {
+    extract: async (item) => {
+      extractCalls += 1;
+      return {
+        canonicalUrl: item.url,
+        title: item.title,
+        body: item.snippet,
+        publishedAt: oldDateIso,
+      };
+    },
+  };
+
+  const analyzer: LlmAnalyzer = {
+    healthCheck: async () => ({ ok: true, oauth: true }),
+    analyze: async (): Promise<SecurityAnalysis> => {
+      analyzeCalls += 1;
+      throw new Error('Should not analyze stale articles');
+    },
+  };
+
+  const notifier: Notifier = {
+    publishIncident: async () => ({ messageId: 1 }),
+    sendOperationalAlert: async () => {},
+  };
+
+  const useCase = new SyncNewsUseCase({
+    repository: repo,
+    fetchers: [fetcher],
+    bodyExtractor: extractor,
+    llmAnalyzer: analyzer,
+    notifier,
+    logger: silentLogger,
+    options: { sources: [krPressSource], maxArticleAgeHours: 24 },
+  });
+
+  try {
+    const stats = await useCase.executeTick(0);
+    assert.equal(stats.staleSkipped, 2);
+    assert.equal(stats.articlesQueued, 0);
+    assert.equal(extractCalls, 1);
+    assert.equal(analyzeCalls, 0);
+    assert.equal(repo.hasCanonicalUrl('https://n.news.naver.com/mnews/article/009/999999'), true);
+  } finally {
+    repo.close();
+  }
+});

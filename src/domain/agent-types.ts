@@ -44,6 +44,11 @@ export interface AgentTurnResponse {
   readonly toolCalls: readonly ResponsesFunctionCall[];
 }
 
+export interface AgentProgressSink {
+  onStatus(statusText: string): void;
+  onTextDelta(accumulatedText: string): void;
+}
+
 export interface IncidentDetailRecord {
   readonly id: number;
   readonly headline: string;

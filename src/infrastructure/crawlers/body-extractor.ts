@@ -1,6 +1,7 @@
 import { Readability } from '@mozilla/readability';
 import { load } from 'cheerio';
 import { parseHTML } from 'linkedom';
+import { parseKoreanOrIsoDate } from '../../domain/dates.js';
 import type { RawFeedItem } from '../../domain/entities.js';
 import { canonicalizeUrl } from '../../domain/keywords.js';
 import type { BodyExtractor } from '../../domain/ports.js';
@@ -8,6 +9,28 @@ import { safeFetchText } from '../http/safe-fetch.js';
 
 function cleanText(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
+}
+
+function extractPublishedAtFromHtml(html: string): string | null {
+  const $ = load(html);
+  const candidates = [
+    $('[data-date-time]').first().attr('data-date-time'),
+    $('meta[property="article:published_time"]').first().attr('content'),
+    $('meta[name="pubdate"]').first().attr('content'),
+    $('meta[name="publish-date"]').first().attr('content'),
+    $('time[datetime]').first().attr('datetime'),
+  ];
+
+  for (const raw of candidates) {
+    if (!raw) {
+      continue;
+    }
+    const parsed = parseKoreanOrIsoDate(raw);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  return null;
 }
 
 function extractBySiteSelector(url: string, html: string): { title: string; body: string } | null {
@@ -72,7 +95,7 @@ export class HtmlBodyExtractor implements BodyExtractor {
   async extract(
     item: RawFeedItem,
     shouldFetchBody: boolean,
-  ): Promise<{ canonicalUrl: string; title: string; body: string }> {
+  ): Promise<{ canonicalUrl: string; title: string; body: string; publishedAt?: string | null }> {
     const fallbackUrl = canonicalizeUrl(item.url);
 
     if (!shouldFetchBody) {
@@ -80,11 +103,13 @@ export class HtmlBodyExtractor implements BodyExtractor {
         canonicalUrl: fallbackUrl,
         title: item.title,
         body: item.snippet,
+        publishedAt: null,
       };
     }
 
     const res = await safeFetchText(item.url);
     const finalCanonical = canonicalizeUrl(res.finalUrl || item.url);
+    const extractedPublishedAt = extractPublishedAtFromHtml(res.text);
 
     const preferExtractedTitle =
       !item.title.trim() || item.title.startsWith('네이버 보안 뉴스');
@@ -95,6 +120,7 @@ export class HtmlBodyExtractor implements BodyExtractor {
         canonicalUrl: finalCanonical,
         title: preferExtractedTitle && bySelector.title ? bySelector.title : item.title,
         body: bySelector.body,
+        publishedAt: extractedPublishedAt,
       };
     }
 
@@ -104,6 +130,7 @@ export class HtmlBodyExtractor implements BodyExtractor {
         canonicalUrl: finalCanonical,
         title: preferExtractedTitle && byReadability.title ? byReadability.title : item.title,
         body: byReadability.body,
+        publishedAt: extractedPublishedAt,
       };
     }
 
@@ -111,6 +138,7 @@ export class HtmlBodyExtractor implements BodyExtractor {
       canonicalUrl: finalCanonical,
       title: item.title,
       body: item.snippet,
+      publishedAt: extractedPublishedAt,
     };
   }
 }

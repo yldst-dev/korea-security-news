@@ -17,6 +17,7 @@ export interface AppConfig {
   readonly telegramQuietEndHourKst: number;
   readonly pollIntervalMinutes: number;
   readonly maxAnalyzePerTick: number;
+  readonly maxArticleAgeHours: number;
   readonly minSeverityKr: number;
   readonly minSeverityGlobal: number;
   readonly sqliteDbPath: string;
@@ -78,6 +79,10 @@ const envSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().min(1).max(50).default(10),
   ),
+  MAX_ARTICLE_AGE_HOURS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1).max(168).default(24),
+  ),
   MIN_SEVERITY_KR: z.preprocess(
     emptyToUndefined,
     z.coerce.number().int().min(1).max(10).default(5),
@@ -121,6 +126,7 @@ export function parseAppConfig(
     telegramQuietEndHourKst: parsed.TELEGRAM_QUIET_END_HOUR_KST,
     pollIntervalMinutes: parsed.POLL_INTERVAL_MINUTES,
     maxAnalyzePerTick: parsed.MAX_ANALYZE_PER_TICK,
+    maxArticleAgeHours: parsed.MAX_ARTICLE_AGE_HOURS,
     minSeverityKr: parsed.MIN_SEVERITY_KR,
     minSeverityGlobal: parsed.MIN_SEVERITY_GLOBAL,
     sqliteDbPath: parsed.SQLITE_DB_PATH,

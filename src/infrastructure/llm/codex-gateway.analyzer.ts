@@ -106,6 +106,7 @@ function extractCompletedPayload(completedEvent: Record<string, unknown>): {
 
 export async function parseCodexSseResponse(
   body: ReadableStream<Uint8Array>,
+  onTextDelta?: (accumulatedText: string) => void,
 ): Promise<AgentTurnResponse> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -138,6 +139,9 @@ export async function parseCodexSseResponse(
     const eventType = event.type;
     if (eventType === 'response.output_text.delta' && typeof event.delta === 'string') {
       deltaText += event.delta;
+      if (onTextDelta && deltaText.trim()) {
+        onTextDelta(deltaText);
+      }
       return;
     }
 
@@ -447,6 +451,7 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
     readonly instructions: string;
     readonly input: readonly ResponsesInputItem[];
     readonly tools: readonly ResponsesToolDefinition[];
+    readonly onTextDelta?: (accumulatedText: string) => void;
   }): Promise<AgentTurnResponse> {
     const model = await this.resolveModel();
     return this.requestResponses({
@@ -454,6 +459,7 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
       instructions: params.instructions,
       input: params.input,
       tools: params.tools,
+      ...(params.onTextDelta ? { onTextDelta: params.onTextDelta } : {}),
     });
   }
 
@@ -462,6 +468,7 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
     readonly instructions: string;
     readonly input: readonly ResponsesInputItem[];
     readonly tools?: readonly ResponsesToolDefinition[];
+    readonly onTextDelta?: (accumulatedText: string) => void;
   }): Promise<AgentTurnResponse> {
     const payload: Record<string, unknown> = {
       model: params.model,
@@ -505,6 +512,6 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
       throw new GatewayTemporaryError('Gateway returned empty response stream');
     }
 
-    return parseCodexSseResponse(res.body);
+    return parseCodexSseResponse(res.body, params.onTextDelta);
   }
 }
