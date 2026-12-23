@@ -156,6 +156,23 @@ async function main(): Promise<void> {
       pollerTask = adminPoller.start();
     }
 
+    if (!config.dryRun && notifier.checkChannelHealth) {
+      const channelHealth = await notifier.checkChannelHealth();
+      if (channelHealth.ok) {
+        logger.info('Telegram channel health verified', {
+          chatId: channelHealth.chatId,
+          chatType: channelHealth.chatType,
+          chatTitle: channelHealth.chatTitle,
+        });
+      } else {
+        logger.error('Telegram channel health check failed', {
+          chatId: channelHealth.chatId,
+          error: channelHealth.error,
+        });
+        await syncUseCase.reportStartupChannelIssue(channelHealth);
+      }
+    }
+
     logger.info('Starting security news crawler', {
       sources: DEFAULT_SOURCES.length,
       pollIntervalMinutes: config.pollIntervalMinutes,

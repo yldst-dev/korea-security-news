@@ -387,7 +387,9 @@ export class TelegramAdminPoller {
           scope: { type: 'chat', chat_id: this.adminChatId },
           commands: [
             { command: 'crawl', description: '보안 뉴스 지금 즉시 크롤링' },
-            { command: 'status', description: '게이트웨이·대기열·출처 상태 확인' },
+            { command: 'status', description: '게이트웨이·채널 권한·대기열 상태 확인' },
+            { command: 'failed', description: '발송 실패·대기 사건과 오류 원인 확인' },
+            { command: 'retry', description: '발송 실패·대기 사건 즉시 재발송' },
             { command: 'recent', description: '최근 수집된 보안 사건 조회' },
             { command: 'held', description: '보류 중인 다크웹 미확인 제보 확인' },
             { command: 'approve', description: '보류 사건을 공개 채널에 발행' },

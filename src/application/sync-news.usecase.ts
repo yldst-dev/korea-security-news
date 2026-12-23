@@ -1,6 +1,16 @@
 import { isWithinFreshnessWindow } from '../domain/dates.js';
-import type { ExtractedArticle, SourceConfig } from '../domain/entities.js';
-import { GatewayAuthError, GatewayTemporaryError } from '../domain/errors.js';
+import type {
+  ChannelHealthResult,
+  ExtractedArticle,
+  NotificationPayload,
+  SourceConfig,
+  StoredIncident,
+} from '../domain/entities.js';
+import {
+  GatewayAuthError,
+  GatewayTemporaryError,
+  TelegramDeliveryError,
+} from '../domain/errors.js';
 import {
   canonicalizeUrl,
   computeContentHash,
@@ -27,6 +37,30 @@ import {
 
 const SOURCE_ALERT_THRESHOLD = 5;
 const SOURCE_ALERT_COOLDOWN_MS = 24 * 3600 * 1000;
+const MAX_AUTO_DELIVERY_ATTEMPTS = 8;
+const DELIVERY_ALERT_COOLDOWN_MS = 24 * 3600 * 1000;
+const APP_STATE_DELIVERY_ALERT_AT = 'delivery_alert_last_sent_at';
+const APP_STATE_DELIVERY_ALERT_SIG = 'delivery_alert_last_sig';
+
+const TRANSIENT_DELIVERY_RETRY_MINUTES = [5, 10, 20, 40, 60, 120, 180, 240] as const;
+const PERMANENT_DELIVERY_RETRY_MINUTES = [15, 30, 60, 120, 180, 240, 360, 360] as const;
+
+interface TickDeliveryState {
+  blocked: boolean;
+  blockedReason: string | null;
+  blockedRetryAfterMs: number | null;
+  consecutiveFailures: number;
+}
+
+export interface RetryDeliveriesResult {
+  readonly ok: boolean;
+  readonly channelHealth: ChannelHealthResult;
+  readonly attempted: number;
+  readonly sent: number;
+  readonly failed: number;
+  readonly remainingHourlyBudget: number;
+  readonly lastError: string | null;
+}
 
 function computeSourceCooldownMs(failCount: number): number {
   if (failCount <= 1) {
@@ -44,7 +78,11 @@ function computeSourceCooldownMs(failCount: number): number {
   return 6 * 60 * 60 * 1000;
 }
 
-function shouldSendSourceAlert(failCount: number, lastAlertedAt: string | null | undefined, nowMs: number): boolean {
+function shouldSendSourceAlert(
+  failCount: number,
+  lastAlertedAt: string | null | undefined,
+  nowMs: number,
+): boolean {
   if (failCount < SOURCE_ALERT_THRESHOLD) {
     return false;
   }
@@ -53,6 +91,13 @@ function shouldSendSourceAlert(failCount: number, lastAlertedAt: string | null |
   }
   const prevMs = Date.parse(lastAlertedAt);
   return Number.isNaN(prevMs) || nowMs - prevMs >= SOURCE_ALERT_COOLDOWN_MS;
+}
+
+function normalizeDeliveryAlertSignature(err: unknown): string {
+  if (err instanceof TelegramDeliveryError) {
+    return `tg:${err.statusCode ?? 'net'}:${err.channelWide ? 'channel' : 'msg'}`;
+  }
+  return 'tg:unknown';
 }
 
 export interface SyncNewsOptions {
@@ -65,6 +110,7 @@ export interface SyncNewsOptions {
   readonly minSeverityGlobal?: number;
   readonly dryRun?: boolean;
   readonly disableSourceCooldown?: boolean;
+  readonly disableDeliveryBackoff?: boolean;
 }
 
 export interface SyncTickStats {
@@ -75,6 +121,9 @@ export interface SyncTickStats {
   readonly staleSkipped: number;
   readonly articlesAnalyzed: number;
   readonly messagesSent: number;
+  readonly deliveriesRetried: number;
+  readonly deliveriesQueued: number;
+  readonly deliveriesFailed: number;
   readonly heldUnverified: number;
   readonly authPaused: boolean;
   readonly skippedBusy?: boolean;
@@ -139,6 +188,7 @@ export class SyncNewsUseCase {
       minSeverityGlobal: deps.options.minSeverityGlobal ?? 7,
       dryRun: deps.options.dryRun ?? false,
       disableSourceCooldown: deps.options.disableSourceCooldown ?? false,
+      disableDeliveryBackoff: deps.options.disableDeliveryBackoff ?? false,
     };
   }
 
@@ -146,28 +196,179 @@ export class SyncNewsUseCase {
     return this.running;
   }
 
+  async reportStartupChannelIssue(health: ChannelHealthResult): Promise<void> {
+    if (health.ok) {
+      return;
+    }
+    const detail = health.error ?? `대상 채널(${health.chatId}) 점검 실패`;
+    await this.alertDeliveryFailureIfNeeded(detail, 'tg:startup:channel');
+  }
+
+  async retryPendingDeliveries(incidentId?: number): Promise<RetryDeliveriesResult> {
+    return this.runQueuedExclusive(async () => {
+      const channelHealth: ChannelHealthResult = this.notifier.checkChannelHealth
+        ? await this.notifier.checkChannelHealth()
+        : { ok: true, chatId: 'configured' };
+
+      const remainingHourlyBudget = Math.max(
+        0,
+        this.options.maxMessagesPerHour - this.repository.countSentLastHour(),
+      );
+
+      if (!channelHealth.ok) {
+        return {
+          ok: false,
+          channelHealth,
+          attempted: 0,
+          sent: 0,
+          failed: 0,
+          remainingHourlyBudget,
+          lastError: channelHealth.error ?? 'Telegram 채널 상태 점검에 실패했습니다.',
+        };
+      }
+
+      const deliveryState: TickDeliveryState = {
+        blocked: false,
+        blockedReason: null,
+        blockedRetryAfterMs: null,
+        consecutiveFailures: 0,
+      };
+
+      if (incidentId !== undefined) {
+        const incident = this.repository.getIncidentById(incidentId);
+        if (!incident) {
+          return {
+            ok: false,
+            channelHealth,
+            attempted: 0,
+            sent: 0,
+            failed: 0,
+            remainingHourlyBudget,
+            lastError: `사건 #${incidentId} 을(를) 찾을 수 없습니다.`,
+          };
+        }
+        if (incident.dispatchState === 'sent' && incident.telegramMessageId !== null) {
+          return {
+            ok: false,
+            channelHealth,
+            attempted: 0,
+            sent: 0,
+            failed: 0,
+            remainingHourlyBudget,
+            lastError: `사건 #${incidentId} 은(는) 이미 발행되었습니다 (message_id: ${incident.telegramMessageId}).`,
+          };
+        }
+        const payload = this.buildPayloadFromStoredIncident(incident);
+        const res = await this.dispatchMessage(payload);
+        if (res.ok) {
+          this.repository.updateIncidentAfterDispatch(incident.id, 'sent', res.messageId);
+          this.clearDeliveryAlertState();
+          return {
+            ok: true,
+            channelHealth,
+            attempted: 1,
+            sent: 1,
+            failed: 0,
+            remainingHourlyBudget: Math.max(0, remainingHourlyBudget - 1),
+            lastError: null,
+          };
+        }
+
+        const nextAttempts = incident.deliveryAttempts + 1;
+        const delayMs = this.computeDeliveryRetryDelayMs(nextAttempts, res.error);
+        this.repository.updateIncidentDeliveryFailure(
+          incident.id,
+          nextAttempts,
+          new Date(Date.now() + delayMs).toISOString(),
+          res.errorMessage,
+          'failed',
+        );
+        return {
+          ok: false,
+          channelHealth,
+          attempted: 1,
+          sent: 0,
+          failed: 1,
+          remainingHourlyBudget,
+          lastError: res.errorMessage,
+        };
+      }
+
+      if (remainingHourlyBudget <= 0) {
+        return {
+          ok: false,
+          channelHealth,
+          attempted: 0,
+          sent: 0,
+          failed: 0,
+          remainingHourlyBudget: 0,
+          lastError: `최근 1시간 발송 한도(${this.options.maxMessagesPerHour}건)에 도달했습니다.`,
+        };
+      }
+
+      const targets = this.repository.listDeliverableIncidents(
+        Math.min(10, remainingHourlyBudget),
+        Math.max(this.options.maxArticleAgeHours, 72),
+        MAX_AUTO_DELIVERY_ATTEMPTS,
+        true,
+      );
+
+      let attempted = 0;
+      let sent = 0;
+      let failed = 0;
+      let lastError: string | null = null;
+
+      for (const incident of targets) {
+        if (deliveryState.blocked) {
+          break;
+        }
+        attempted += 1;
+        const payload = this.buildPayloadFromStoredIncident(incident);
+        const res = await this.dispatchMessage(payload);
+        if (res.ok) {
+          this.repository.updateIncidentAfterDispatch(incident.id, 'sent', res.messageId);
+          this.clearDeliveryAlertState();
+          deliveryState.consecutiveFailures = 0;
+          sent += 1;
+        } else {
+          const nextAttempts = incident.deliveryAttempts + 1;
+          const delayMs = this.computeDeliveryRetryDelayMs(nextAttempts, res.error);
+          this.repository.updateIncidentDeliveryFailure(
+            incident.id,
+            nextAttempts,
+            new Date(Date.now() + delayMs).toISOString(),
+            res.errorMessage,
+            'failed',
+          );
+          failed += 1;
+          lastError = res.errorMessage;
+          await this.handleDeliveryFailure(res.error, res.errorMessage, deliveryState);
+        }
+      }
+
+      return {
+        ok: failed === 0,
+        channelHealth,
+        attempted,
+        sent,
+        failed,
+        remainingHourlyBudget: Math.max(
+          0,
+          this.options.maxMessagesPerHour - this.repository.countSentLastHour(),
+        ),
+        lastError,
+      };
+    });
+  }
+
   async executeNow(
     sourceIds?: readonly string[],
     onProgress?: (statusText: string) => void,
   ): Promise<SyncTickStats> {
-    let resolveTurn!: () => void;
-    const prevManual = this.manualQueue;
-    this.manualQueue = new Promise<void>((resolve) => {
-      resolveTurn = resolve;
-    });
-
-    try {
-      await prevManual;
-
-      while (this.activeRun) {
-        onProgress?.('진행 중인 수집 작업이 마무리되기를 기다리는 중입니다...');
-        await this.activeRun;
-      }
-
-      return await this.runLocked(0, sourceIds, onProgress);
-    } finally {
-      resolveTurn();
-    }
+    return this.runQueuedExclusive(
+      () => this.runLocked(0, sourceIds, onProgress),
+      onProgress,
+    );
   }
 
   async executeTick(
@@ -184,6 +385,9 @@ export class SyncNewsUseCase {
         staleSkipped: 0,
         articlesAnalyzed: 0,
         messagesSent: 0,
+        deliveriesRetried: 0,
+        deliveriesQueued: 0,
+        deliveriesFailed: 0,
         heldUnverified: 0,
         authPaused: false,
         skippedBusy: true,
@@ -191,6 +395,30 @@ export class SyncNewsUseCase {
     }
 
     return this.runLocked(tickNumber, explicitSourceIds, onProgress);
+  }
+
+  private async runQueuedExclusive<T>(
+    task: () => Promise<T>,
+    onProgress?: (statusText: string) => void,
+  ): Promise<T> {
+    let resolveTurn!: () => void;
+    const prevManual = this.manualQueue;
+    this.manualQueue = new Promise<void>((resolve) => {
+      resolveTurn = resolve;
+    });
+
+    try {
+      await prevManual;
+
+      while (this.activeRun) {
+        onProgress?.('진행 중인 수집 작업이 마무리되기를 기다리는 중입니다...');
+        await this.activeRun;
+      }
+
+      return await task();
+    } finally {
+      resolveTurn();
+    }
   }
 
   private async runLocked(
@@ -443,14 +671,32 @@ export class SyncNewsUseCase {
       }
     });
 
+    const deliveryState: TickDeliveryState = {
+      blocked: false,
+      blockedReason: null,
+      blockedRetryAfterMs: null,
+      consecutiveFailures: 0,
+    };
+
+    let articlesAnalyzed = 0;
+    let messagesSent = 0;
+    let deliveriesRetried = 0;
+    let deliveriesQueued = 0;
+    let deliveriesFailed = 0;
+    let heldUnverified = 0;
+    let authPaused = false;
+
+    if (!explicitSourceIds || explicitSourceIds.length === 0) {
+      const drained = await this.drainDeliverableIncidents(deliveryState, onProgress);
+      messagesSent += drained.sent;
+      deliveriesRetried += drained.sent;
+      deliveriesFailed += drained.failed;
+    }
+
     const pending = this.repository.getPendingArticles(
       this.options.maxAnalyzePerTick,
       explicitSourceIds,
     );
-    let articlesAnalyzed = 0;
-    let messagesSent = 0;
-    let heldUnverified = 0;
-    let authPaused = false;
 
     if (pending.length > 0) {
       onProgress?.(
@@ -519,8 +765,34 @@ export class SyncNewsUseCase {
                 record.id,
                 matched.similarity,
               );
+
+              if (matched.incident.telegramMessageId === null) {
+                const upgradedSeverity = Math.max(matched.incident.severity, analysis.severity);
+                const upgradedVerification =
+                  analysis.verification === 'official'
+                    ? 'official'
+                    : matched.incident.verification;
+                const nextState =
+                  dispatchDecision === 'sent' &&
+                  matched.incident.dispatchState === 'low_severity'
+                    ? 'queued'
+                    : matched.incident.dispatchState;
+
+                this.repository.updateIncidentAfterDispatch(
+                  matched.incident.id,
+                  nextState,
+                  null,
+                  upgradedSeverity,
+                  upgradedVerification,
+                );
+                this.repository.updateArticleStatus(record.id, 'duplicate');
+                duplicatesSkipped += 1;
+                continue;
+              }
+
               const willFollowUp =
                 dispatchDecision === 'sent' &&
+                !deliveryState.blocked &&
                 shouldSendFollowUp(matched.incident, analysis) &&
                 this.repository.countSentLastHour() < this.options.maxMessagesPerHour;
 
@@ -534,7 +806,7 @@ export class SyncNewsUseCase {
                 continue;
               }
 
-              const sent = await this.dispatchMessage({
+              const followUpRes = await this.dispatchMessage({
                 incidentId: matched.incident.id,
                 headline: analysis.headline,
                 summaryLines: analysis.summaryLines,
@@ -550,7 +822,7 @@ export class SyncNewsUseCase {
                 replyToMessageId: matched.incident.telegramMessageId,
                 isUpdate: true,
               });
-              if (sent !== null) {
+              if (followUpRes.ok) {
                 this.repository.updateIncidentAfterDispatch(
                   matched.incident.id,
                   'sent',
@@ -558,12 +830,21 @@ export class SyncNewsUseCase {
                   Math.max(matched.incident.severity, analysis.severity),
                   analysis.verification,
                 );
+                this.clearDeliveryAlertState();
+                deliveryState.consecutiveFailures = 0;
                 messagesSent += 1;
+              } else {
+                deliveriesFailed += 1;
+                await this.handleDeliveryFailure(
+                  followUpRes.error,
+                  followUpRes.errorMessage,
+                  deliveryState,
+                );
               }
               continue;
             }
 
-            const initialState = dispatchDecision === 'sent' ? 'low_severity' : dispatchDecision;
+            const initialState = dispatchDecision === 'sent' ? 'queued' : dispatchDecision;
             const incidentId = this.repository.createIncident(
               analysis,
               record.article,
@@ -577,36 +858,65 @@ export class SyncNewsUseCase {
               continue;
             }
 
-            if (
-              dispatchDecision === 'sent' &&
-              this.repository.countSentLastHour() < this.options.maxMessagesPerHour
-            ) {
-              const sentMessageId = await this.dispatchMessage({
+            if (dispatchDecision !== 'sent') {
+              continue;
+            }
+
+            if (deliveryState.blocked) {
+              const delayMs =
+                deliveryState.blockedRetryAfterMs ?? this.computeDeliveryRetryDelayMs(1, null);
+              this.repository.updateIncidentDeliveryFailure(
                 incidentId,
-                headline: analysis.headline,
-                summaryLines: analysis.summaryLines,
-                region: analysis.region,
-                category: analysis.category,
-                severity: analysis.severity,
-                verification: analysis.verification,
-                cves: analysis.cves,
-                tags: analysis.tags,
-                sourceName: record.article.sourceName,
-                sourceUrl: record.article.canonicalUrl,
-                publishedAt: record.article.publishedAt,
-                replyToMessageId: null,
-                isUpdate: false,
-              });
-              if (sentMessageId !== null) {
-                this.repository.updateIncidentAfterDispatch(
-                  incidentId,
-                  'sent',
-                  sentMessageId,
-                );
-                messagesSent += 1;
-              } else {
-                this.repository.updateIncidentAfterDispatch(incidentId, 'failed', null);
-              }
+                0,
+                new Date(Date.now() + delayMs).toISOString(),
+                deliveryState.blockedReason ?? '채널 발송 일시 중단으로 대기열 보관',
+                'queued',
+              );
+              deliveriesQueued += 1;
+              continue;
+            }
+
+            if (this.repository.countSentLastHour() >= this.options.maxMessagesPerHour) {
+              deliveriesQueued += 1;
+              continue;
+            }
+
+            const sendRes = await this.dispatchMessage({
+              incidentId,
+              headline: analysis.headline,
+              summaryLines: analysis.summaryLines,
+              region: analysis.region,
+              category: analysis.category,
+              severity: analysis.severity,
+              verification: analysis.verification,
+              cves: analysis.cves,
+              tags: analysis.tags,
+              sourceName: record.article.sourceName,
+              sourceUrl: record.article.canonicalUrl,
+              publishedAt: record.article.publishedAt,
+              replyToMessageId: null,
+              isUpdate: false,
+            });
+            if (sendRes.ok) {
+              this.repository.updateIncidentAfterDispatch(incidentId, 'sent', sendRes.messageId);
+              this.clearDeliveryAlertState();
+              deliveryState.consecutiveFailures = 0;
+              messagesSent += 1;
+            } else {
+              const delayMs = this.computeDeliveryRetryDelayMs(1, sendRes.error);
+              this.repository.updateIncidentDeliveryFailure(
+                incidentId,
+                1,
+                new Date(Date.now() + delayMs).toISOString(),
+                sendRes.errorMessage,
+                'failed',
+              );
+              deliveriesFailed += 1;
+              await this.handleDeliveryFailure(
+                sendRes.error,
+                sendRes.errorMessage,
+                deliveryState,
+              );
             }
           } catch (err) {
             if (err instanceof GatewayAuthError) {
@@ -654,12 +964,115 @@ export class SyncNewsUseCase {
       staleSkipped,
       articlesAnalyzed,
       messagesSent,
+      deliveriesRetried,
+      deliveriesQueued,
+      deliveriesFailed,
       heldUnverified,
       authPaused,
     };
   }
 
-  private async dispatchMessage(payload: Parameters<Notifier['publishIncident']>[0]): Promise<number | null> {
+  private async drainDeliverableIncidents(
+    deliveryState: TickDeliveryState,
+    onProgress?: (statusText: string) => void,
+  ): Promise<{ sent: number; failed: number }> {
+    const remaining = this.options.maxMessagesPerHour - this.repository.countSentLastHour();
+    if (remaining <= 0 || deliveryState.blocked) {
+      return { sent: 0, failed: 0 };
+    }
+
+    const maxAgeHours = Math.max(this.options.maxArticleAgeHours, 48);
+    const deliverables = this.repository.listDeliverableIncidents(
+      remaining,
+      maxAgeHours,
+      MAX_AUTO_DELIVERY_ATTEMPTS,
+      false,
+    );
+
+    if (deliverables.length === 0) {
+      return { sent: 0, failed: 0 };
+    }
+
+    onProgress?.(`미발송 대기 사건 ${deliverables.length}건 자동 재발송을 시도합니다...`);
+
+    let sent = 0;
+    let failed = 0;
+
+    for (const incident of deliverables) {
+      if (deliveryState.blocked) {
+        break;
+      }
+      if (this.repository.countSentLastHour() >= this.options.maxMessagesPerHour) {
+        break;
+      }
+
+      const payload = this.buildPayloadFromStoredIncident(incident);
+      const res = await this.dispatchMessage(payload);
+      if (res.ok) {
+        this.repository.updateIncidentAfterDispatch(incident.id, 'sent', res.messageId);
+        this.clearDeliveryAlertState();
+        deliveryState.consecutiveFailures = 0;
+        sent += 1;
+      } else {
+        const nextAttempts = incident.deliveryAttempts + 1;
+        const delayMs = this.computeDeliveryRetryDelayMs(nextAttempts, res.error);
+        this.repository.updateIncidentDeliveryFailure(
+          incident.id,
+          nextAttempts,
+          new Date(Date.now() + delayMs).toISOString(),
+          res.errorMessage,
+          'failed',
+        );
+        failed += 1;
+        await this.handleDeliveryFailure(res.error, res.errorMessage, deliveryState);
+      }
+    }
+
+    return { sent, failed };
+  }
+
+  private buildPayloadFromStoredIncident(incident: StoredIncident): NotificationPayload {
+    const detail = this.repository.getIncidentDetail(incident.id);
+    const firstArticle = detail?.articles[0];
+    return {
+      incidentId: incident.id,
+      headline: incident.headline,
+      summaryLines: incident.summaryLines,
+      region: incident.region,
+      category: incident.category,
+      severity: incident.severity,
+      verification: incident.verification,
+      cves: incident.cves,
+      tags: incident.tags.length > 0 ? incident.tags : [incident.category.replace('/', '_')],
+      sourceName: firstArticle?.sourceName ?? '보안 뉴스',
+      sourceUrl: firstArticle?.canonicalUrl ?? incident.sourceUrls[0] ?? 'https://www.boho.or.kr',
+      publishedAt: firstArticle?.publishedAt ?? incident.firstSeenAt,
+      replyToMessageId: null,
+      isUpdate: false,
+    };
+  }
+
+  private computeDeliveryRetryDelayMs(attempts: number, err: unknown): number {
+    if (this.options.disableDeliveryBackoff) {
+      return 0;
+    }
+    if (err instanceof TelegramDeliveryError && err.retryAfterMs !== null) {
+      return Math.max(err.retryAfterMs, 60_000);
+    }
+    const idx = Math.min(Math.max(attempts - 1, 0), TRANSIENT_DELIVERY_RETRY_MINUTES.length - 1);
+    const isPermanentChannelError =
+      err instanceof TelegramDeliveryError && !err.retryable && err.channelWide;
+    const schedule = isPermanentChannelError
+      ? PERMANENT_DELIVERY_RETRY_MINUTES
+      : TRANSIENT_DELIVERY_RETRY_MINUTES;
+    return (schedule[idx] ?? 60) * 60 * 1000;
+  }
+
+  private async dispatchMessage(
+    payload: NotificationPayload,
+  ): Promise<
+    { ok: true; messageId: number } | { ok: false; error: unknown; errorMessage: string }
+  > {
     try {
       const res = await this.notifier.publishIncident(payload);
       this.repository.recordDelivery(
@@ -669,9 +1082,9 @@ export class SyncNewsUseCase {
         'sent',
         null,
       );
-      return res.messageId;
+      return { ok: true, messageId: res.messageId };
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 300);
       this.repository.recordDelivery(
         payload.incidentId,
         null,
@@ -683,8 +1096,60 @@ export class SyncNewsUseCase {
         incidentId: payload.incidentId,
         error: errorMessage,
       });
-      return null;
+      return { ok: false, error: err, errorMessage };
     }
+  }
+
+  private async handleDeliveryFailure(
+    err: unknown,
+    errorMessage: string,
+    deliveryState: TickDeliveryState,
+  ): Promise<void> {
+    deliveryState.consecutiveFailures += 1;
+    const isChannelWide =
+      (err instanceof TelegramDeliveryError && err.channelWide) ||
+      deliveryState.consecutiveFailures >= 2;
+
+    if (isChannelWide) {
+      deliveryState.blocked = true;
+      deliveryState.blockedReason = errorMessage;
+      deliveryState.blockedRetryAfterMs =
+        err instanceof TelegramDeliveryError ? err.retryAfterMs : null;
+    }
+
+    await this.alertDeliveryFailureIfNeeded(errorMessage, normalizeDeliveryAlertSignature(err));
+  }
+
+  private async alertDeliveryFailureIfNeeded(
+    errorMessage: string,
+    signature: string,
+  ): Promise<void> {
+    if (this.options.dryRun) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const prevAt = this.repository.getAppState(APP_STATE_DELIVERY_ALERT_AT);
+    const prevSig = this.repository.getAppState(APP_STATE_DELIVERY_ALERT_SIG);
+    const prevMs = prevAt ? Date.parse(prevAt) : Number.NaN;
+    const withinCooldown =
+      !Number.isNaN(prevMs) && nowMs - prevMs < DELIVERY_ALERT_COOLDOWN_MS && prevSig === signature;
+
+    if (withinCooldown) {
+      return;
+    }
+
+    this.repository.setAppState(APP_STATE_DELIVERY_ALERT_AT, new Date(nowMs).toISOString());
+    this.repository.setAppState(APP_STATE_DELIVERY_ALERT_SIG, signature);
+
+    await this.safeAlert(
+      `[채널 발송 점검] 공개 채널 발송이 실패했습니다 (원인: ${errorMessage}). 미발송 사건은 대기열에 보관되며 복구 시 자동 재발송됩니다. /status 또는 /failed 로 상세 원인을 확인해 주세요.`,
+    );
+  }
+
+  private clearDeliveryAlertState(): void {
+    this.repository.deleteAppState(APP_STATE_DELIVERY_ALERT_AT);
+    this.repository.deleteAppState(APP_STATE_DELIVERY_ALERT_SIG);
   }
 
   private async safeAlert(message: string): Promise<void> {

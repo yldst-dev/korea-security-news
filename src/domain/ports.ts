@@ -10,6 +10,8 @@ import type {
 import type {
   AnalyzeArticleContext,
   ArticleStatus,
+  ChannelHealthResult,
+  DeliveryDiagnostics,
   DispatchState,
   ExtractedArticle,
   NotificationPayload,
@@ -67,6 +69,7 @@ export interface MemoryStore {
 export interface Notifier {
   publishIncident(payload: NotificationPayload): Promise<{ readonly messageId: number }>;
   sendOperationalAlert(message: string): Promise<void>;
+  checkChannelHealth?(): Promise<ChannelHealthResult>;
 }
 
 export interface NewsRepository {
@@ -93,6 +96,19 @@ export interface NewsRepository {
     severity?: number,
     verification?: SecurityAnalysis['verification'],
   ): void;
+  updateIncidentDeliveryFailure(
+    incidentId: number,
+    attempts: number,
+    nextRetryAt: string | null,
+    errorMessage: string,
+    dispatchState?: 'failed' | 'queued',
+  ): void;
+  listDeliverableIncidents(
+    limit: number,
+    maxAgeHours: number,
+    maxAttempts: number,
+    includeNotDue?: boolean,
+  ): StoredIncident[];
   recordDelivery(
     incidentId: number,
     telegramMessageId: number | null,
@@ -101,6 +117,7 @@ export interface NewsRepository {
     errorMessage: string | null,
   ): void;
   countSentLastHour(): number;
+  getDeliveryDiagnostics(recentFailureLimit?: number): DeliveryDiagnostics;
   pruneOldBodies(olderThanDays: number): number;
   listSourceStates(): SourceSyncState[];
   getIncidentById(incidentId: number): StoredIncident | null;
@@ -109,6 +126,9 @@ export interface NewsRepository {
   searchIncidents(query: string, limit: number): StoredIncident[];
   getIncidentDetail(incidentId: number): IncidentDetailRecord | null;
   getPendingCount(): number;
+  getAppState(key: string): string | null;
+  setAppState(key: string, value: string): void;
+  deleteAppState(key: string): void;
   appendAgentMessage(sessionId: string, role: 'user' | 'assistant', content: string): void;
   getRecentAgentMessages(sessionId: string, limit: number): AgentChatMessage[];
   clearAgentSession(sessionId: string): void;

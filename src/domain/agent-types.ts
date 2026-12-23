@@ -1,3 +1,5 @@
+import type { DeliveryLogRecord } from './entities.js';
+
 export type MemoryFileKey = 'SOUL' | 'USER' | 'MEMORY';
 
 export interface MemorySnapshot {
@@ -59,7 +61,11 @@ export interface IncidentDetailRecord {
   readonly verification: string;
   readonly primaryCve: string | null;
   readonly cves: readonly string[];
+  readonly tags: readonly string[];
   readonly dispatchState: string;
+  readonly deliveryAttempts: number;
+  readonly nextRetryAt: string | null;
+  readonly lastDeliveryError: string | null;
   readonly telegramMessageId: number | null;
   readonly firstSeenAt: string;
   readonly lastUpdatedAt: string;
@@ -70,4 +76,5 @@ export interface IncidentDetailRecord {
     readonly bodySnippet: string;
     readonly publishedAt: string;
   }[];
+  readonly deliveryLogs: readonly DeliveryLogRecord[];
 }

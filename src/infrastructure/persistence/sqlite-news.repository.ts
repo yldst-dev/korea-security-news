@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { AgentChatMessage, IncidentDetailRecord } from '../../domain/agent-types.js';
 import type {
   ArticleStatus,
+  DeliveryDiagnostics,
+  DeliveryLogRecord,
   DispatchState,
   ExtractedArticle,
   IncidentCategory,
@@ -42,6 +44,18 @@ function buildFtsMatchQuery(tokens: readonly string[]): string | null {
   return safeTokens.length > 0 ? safeTokens.join(' OR ') : null;
 }
 
+function parseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 interface IncidentRow {
   id: number;
   headline: string;
@@ -51,9 +65,14 @@ interface IncidentRow {
   severity: number;
   verification: string;
   primary_cve: string | null;
+  cves_json: string;
+  tags_json: string | null;
   tokens_json: string;
   telegram_message_id: number | null;
   dispatch_state: string;
+  delivery_attempts: number | null;
+  next_retry_at: string | null;
+  last_delivery_error: string | null;
   first_seen_at: string;
   last_updated_at: string;
 }
@@ -133,9 +152,13 @@ export class SqliteNewsRepository implements NewsRepository {
         verification TEXT NOT NULL,
         primary_cve TEXT,
         cves_json TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
         tokens_json TEXT NOT NULL,
         telegram_message_id INTEGER,
         dispatch_state TEXT NOT NULL,
+        delivery_attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
+        last_delivery_error TEXT,
         first_seen_at TEXT NOT NULL,
         last_updated_at TEXT NOT NULL
       );
@@ -170,6 +193,13 @@ export class SqliteNewsRepository implements NewsRepository {
       );
 
       CREATE INDEX IF NOT EXISTS idx_delivery_sent_at ON delivery_logs(sent_at, status);
+      CREATE INDEX IF NOT EXISTS idx_delivery_incident ON delivery_logs(incident_id, id DESC);
+
+      CREATE TABLE IF NOT EXISTS app_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS agent_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -183,6 +213,7 @@ export class SqliteNewsRepository implements NewsRepository {
     `);
 
     this.ensureSourceColumns();
+    this.ensureIncidentColumns();
   }
 
   private ensureSourceColumns(): void {
@@ -197,6 +228,26 @@ export class SqliteNewsRepository implements NewsRepository {
     if (!existing.has('last_alerted_at')) {
       this.db.exec('ALTER TABLE sources ADD COLUMN last_alerted_at TEXT');
     }
+  }
+
+  private ensureIncidentColumns(): void {
+    const cols = this.db.prepare('PRAGMA table_info(incidents)').all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has('tags_json')) {
+      this.db.exec("ALTER TABLE incidents ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!existing.has('delivery_attempts')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!existing.has('next_retry_at')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN next_retry_at TEXT');
+    }
+    if (!existing.has('last_delivery_error')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN last_delivery_error TEXT');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_incidents_dispatch ON incidents(dispatch_state, next_retry_at, first_seen_at)',
+    );
   }
 
   getSourceState(sourceId: string): SourceSyncState | null {
@@ -379,8 +430,9 @@ export class SqliteNewsRepository implements NewsRepository {
     const row = this.db
       .prepare(
         `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, tokens_json, telegram_message_id,
-                dispatch_state, first_seen_at, last_updated_at
+                verification, primary_cve, cves_json, tags_json, tokens_json,
+                telegram_message_id, dispatch_state, delivery_attempts,
+                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
          FROM incidents
          WHERE first_seen_at >= ?
            AND (primary_cve = ? OR cves_json LIKE ?)
@@ -405,8 +457,9 @@ export class SqliteNewsRepository implements NewsRepository {
     const rows = this.db
       .prepare(
         `SELECT i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
-                i.verification, i.primary_cve, i.tokens_json, i.telegram_message_id,
-                i.dispatch_state, i.first_seen_at, i.last_updated_at
+                i.verification, i.primary_cve, i.cves_json, i.tags_json, i.tokens_json,
+                i.telegram_message_id, i.dispatch_state, i.delivery_attempts,
+                i.next_retry_at, i.last_delivery_error, i.first_seen_at, i.last_updated_at
          FROM incidents_fts f
          JOIN incidents i ON i.id = CAST(f.incident_id AS INTEGER)
          WHERE incidents_fts MATCH ?
@@ -435,9 +488,10 @@ export class SqliteNewsRepository implements NewsRepository {
       .prepare(
         `INSERT INTO incidents (
            headline, summary_lines_json, region, category, severity,
-           verification, primary_cve, cves_json, tokens_json,
-           telegram_message_id, dispatch_state, first_seen_at, last_updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+           verification, primary_cve, cves_json, tags_json, tokens_json,
+           telegram_message_id, dispatch_state, delivery_attempts,
+           next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, NULL, NULL, ?, ?)`,
       )
       .run(
         analysis.headline,
@@ -448,6 +502,7 @@ export class SqliteNewsRepository implements NewsRepository {
         analysis.verification,
         primaryCve,
         JSON.stringify(allCves),
+        JSON.stringify(analysis.tags),
         JSON.stringify(mergedTokens),
         dispatchState,
         nowIso,
@@ -492,6 +547,30 @@ export class SqliteNewsRepository implements NewsRepository {
     verification?: VerificationStatus,
   ): void {
     const nowIso = new Date().toISOString();
+    if (dispatchState === 'sent') {
+      this.db
+        .prepare(
+          `UPDATE incidents
+           SET dispatch_state = ?,
+               telegram_message_id = COALESCE(?, telegram_message_id),
+               severity = COALESCE(?, severity),
+               verification = COALESCE(?, verification),
+               next_retry_at = NULL,
+               last_delivery_error = NULL,
+               last_updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          dispatchState,
+          telegramMessageId,
+          severity ?? null,
+          verification ?? null,
+          nowIso,
+          incidentId,
+        );
+      return;
+    }
+
     this.db
       .prepare(
         `UPDATE incidents
@@ -510,6 +589,78 @@ export class SqliteNewsRepository implements NewsRepository {
         nowIso,
         incidentId,
       );
+  }
+
+  updateIncidentDeliveryFailure(
+    incidentId: number,
+    attempts: number,
+    nextRetryAt: string | null,
+    errorMessage: string,
+    dispatchState: 'failed' | 'queued' = 'failed',
+  ): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE incidents
+         SET dispatch_state = ?,
+             delivery_attempts = ?,
+             next_retry_at = ?,
+             last_delivery_error = ?,
+             last_updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        dispatchState,
+        attempts,
+        nextRetryAt,
+        errorMessage.slice(0, 300),
+        nowIso,
+        incidentId,
+      );
+  }
+
+  listDeliverableIncidents(
+    limit: number,
+    maxAgeHours: number,
+    maxAttempts: number,
+    includeNotDue = false,
+  ): StoredIncident[] {
+    const safeLimit = Math.max(1, Math.min(limit, 50));
+    const cutoff = new Date(Date.now() - maxAgeHours * 3600 * 1000).toISOString();
+    const nowIso = new Date().toISOString();
+    const rows = includeNotDue
+      ? (this.db
+          .prepare(
+            `SELECT id, headline, summary_lines_json, region, category, severity,
+                    verification, primary_cve, cves_json, tags_json, tokens_json,
+                    telegram_message_id, dispatch_state, delivery_attempts,
+                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+             FROM incidents
+             WHERE dispatch_state IN ('queued', 'failed')
+               AND telegram_message_id IS NULL
+               AND first_seen_at >= ?
+             ORDER BY first_seen_at ASC, id ASC
+             LIMIT ?`,
+          )
+          .all(cutoff, safeLimit) as unknown as IncidentRow[])
+      : (this.db
+          .prepare(
+            `SELECT id, headline, summary_lines_json, region, category, severity,
+                    verification, primary_cve, cves_json, tags_json, tokens_json,
+                    telegram_message_id, dispatch_state, delivery_attempts,
+                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+             FROM incidents
+             WHERE dispatch_state IN ('queued', 'failed')
+               AND telegram_message_id IS NULL
+               AND first_seen_at >= ?
+               AND delivery_attempts < ?
+               AND (next_retry_at IS NULL OR next_retry_at <= ?)
+             ORDER BY first_seen_at ASC, id ASC
+             LIMIT ?`,
+          )
+          .all(cutoff, maxAttempts, nowIso, safeLimit) as unknown as IncidentRow[]);
+
+    return rows.map((row) => this.mapIncidentRow(row));
   }
 
   recordDelivery(
@@ -545,6 +696,84 @@ export class SqliteNewsRepository implements NewsRepository {
       )
       .get(cutoff) as { cnt: number };
     return row.cnt;
+  }
+
+  getDeliveryDiagnostics(recentFailureLimit = 10): DeliveryDiagnostics {
+    const safeLimit = Math.max(1, Math.min(recentFailureLimit, 25));
+    const counts: Record<DispatchState, number> = {
+      sent: 0,
+      queued: 0,
+      held_unverified: 0,
+      low_severity: 0,
+      failed: 0,
+    };
+
+    const stateRows = this.db
+      .prepare('SELECT dispatch_state, COUNT(*) AS cnt FROM incidents GROUP BY dispatch_state')
+      .all() as Array<{ dispatch_state: string; cnt: number }>;
+    for (const row of stateRows) {
+      if (row.dispatch_state in counts) {
+        counts[row.dispatch_state as DispatchState] = row.cnt;
+      }
+    }
+
+    const lastSentRow = this.db
+      .prepare(
+        `SELECT sent_at FROM delivery_logs
+         WHERE status = 'sent'
+         ORDER BY sent_at DESC, id DESC
+         LIMIT 1`,
+      )
+      .get() as { sent_at: string } | undefined;
+
+    const failureRows = this.db
+      .prepare(
+        `SELECT id, headline, dispatch_state, delivery_attempts, next_retry_at,
+                last_delivery_error, last_updated_at
+         FROM incidents
+         WHERE dispatch_state IN ('failed', 'queued')
+         ORDER BY last_updated_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as Array<{
+      id: number;
+      headline: string;
+      dispatch_state: string;
+      delivery_attempts: number | null;
+      next_retry_at: string | null;
+      last_delivery_error: string | null;
+      last_updated_at: string;
+    }>;
+
+    const latestLogStmt = this.db.prepare(
+      `SELECT error_message, sent_at
+       FROM delivery_logs
+       WHERE incident_id = ?
+       ORDER BY id DESC
+       LIMIT 1`,
+    );
+
+    const recentFailures = failureRows.map((row) => {
+      const log = latestLogStmt.get(row.id) as
+        | { error_message: string | null; sent_at: string }
+        | undefined;
+      return {
+        incidentId: row.id,
+        headline: row.headline,
+        dispatchState: row.dispatch_state as DispatchState,
+        attempts: row.delivery_attempts ?? 0,
+        nextRetryAt: row.next_retry_at,
+        errorMessage: row.last_delivery_error ?? log?.error_message ?? null,
+        lastAttemptAt: log?.sent_at ?? row.last_updated_at,
+      };
+    });
+
+    return {
+      countsByState: counts,
+      sentLastHour: this.countSentLastHour(),
+      lastSuccessfulDeliveryAt: lastSentRow?.sent_at ?? null,
+      recentFailures,
+    };
   }
 
   pruneOldBodies(olderThanDays: number): number {
@@ -593,8 +822,9 @@ export class SqliteNewsRepository implements NewsRepository {
     const row = this.db
       .prepare(
         `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, tokens_json, telegram_message_id,
-                dispatch_state, first_seen_at, last_updated_at
+                verification, primary_cve, cves_json, tags_json, tokens_json,
+                telegram_message_id, dispatch_state, delivery_attempts,
+                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
          FROM incidents
          WHERE id = ?
          LIMIT 1`,
@@ -636,21 +866,23 @@ export class SqliteNewsRepository implements NewsRepository {
       ? (this.db
           .prepare(
             `SELECT id, headline, summary_lines_json, region, category, severity,
-                    verification, primary_cve, tokens_json, telegram_message_id,
-                    dispatch_state, first_seen_at, last_updated_at
+                    verification, primary_cve, cves_json, tags_json, tokens_json,
+                    telegram_message_id, dispatch_state, delivery_attempts,
+                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
              FROM incidents
              WHERE dispatch_state = ?
-             ORDER BY last_updated_at DESC
+             ORDER BY last_updated_at DESC, id DESC
              LIMIT ?`,
           )
           .all(dispatchState, safeLimit) as unknown as IncidentRow[])
       : (this.db
           .prepare(
             `SELECT id, headline, summary_lines_json, region, category, severity,
-                    verification, primary_cve, tokens_json, telegram_message_id,
-                    dispatch_state, first_seen_at, last_updated_at
+                    verification, primary_cve, cves_json, tags_json, tokens_json,
+                    telegram_message_id, dispatch_state, delivery_attempts,
+                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
              FROM incidents
-             ORDER BY last_updated_at DESC
+             ORDER BY last_updated_at DESC, id DESC
              LIMIT ?`,
           )
           .all(safeLimit) as unknown as IncidentRow[]);
@@ -670,8 +902,9 @@ export class SqliteNewsRepository implements NewsRepository {
       const ftsRows = this.db
         .prepare(
           `SELECT i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
-                  i.verification, i.primary_cve, i.tokens_json, i.telegram_message_id,
-                  i.dispatch_state, i.first_seen_at, i.last_updated_at
+                  i.verification, i.primary_cve, i.cves_json, i.tags_json, i.tokens_json,
+                  i.telegram_message_id, i.dispatch_state, i.delivery_attempts,
+                  i.next_retry_at, i.last_delivery_error, i.first_seen_at, i.last_updated_at
            FROM incidents_fts f
            JOIN incidents i ON i.id = CAST(f.incident_id AS INTEGER)
            WHERE incidents_fts MATCH ?
@@ -689,8 +922,9 @@ export class SqliteNewsRepository implements NewsRepository {
     const fallbackRows = this.db
       .prepare(
         `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, tokens_json, telegram_message_id,
-                dispatch_state, first_seen_at, last_updated_at
+                verification, primary_cve, cves_json, tags_json, tokens_json,
+                telegram_message_id, dispatch_state, delivery_attempts,
+                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
          FROM incidents
          WHERE headline LIKE ? OR summary_lines_json LIKE ? OR cves_json LIKE ?
          ORDER BY last_updated_at DESC
@@ -705,15 +939,14 @@ export class SqliteNewsRepository implements NewsRepository {
     const row = this.db
       .prepare(
         `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, cves_json, telegram_message_id,
-                dispatch_state, first_seen_at, last_updated_at
+                verification, primary_cve, cves_json, tags_json, tokens_json,
+                telegram_message_id, dispatch_state, delivery_attempts,
+                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
          FROM incidents
          WHERE id = ?
          LIMIT 1`,
       )
-      .get(incidentId) as
-      | (IncidentRow & { cves_json: string })
-      | undefined;
+      .get(incidentId) as unknown as IncidentRow | undefined;
 
     if (!row) {
       return null;
@@ -736,17 +969,49 @@ export class SqliteNewsRepository implements NewsRepository {
       published_at: string;
     }>;
 
+    const deliveryRows = this.db
+      .prepare(
+        `SELECT id, incident_id, telegram_message_id, is_reply, status, error_message, sent_at
+         FROM delivery_logs
+         WHERE incident_id = ?
+         ORDER BY id DESC
+         LIMIT 10`,
+      )
+      .all(incidentId) as Array<{
+      id: number;
+      incident_id: number;
+      telegram_message_id: number | null;
+      is_reply: number;
+      status: string;
+      error_message: string | null;
+      sent_at: string;
+    }>;
+
+    const deliveryLogs: DeliveryLogRecord[] = deliveryRows.map((log) => ({
+      id: log.id,
+      incidentId: log.incident_id,
+      telegramMessageId: log.telegram_message_id,
+      isReply: log.is_reply === 1,
+      status: log.status === 'sent' ? 'sent' : 'failed',
+      errorMessage: log.error_message,
+      sentAt: log.sent_at,
+    }));
+
     return {
       id: row.id,
       headline: row.headline,
-      summaryLines: JSON.parse(row.summary_lines_json) as [string, string, string],
+      summaryLines: parseStringArray(row.summary_lines_json),
       region: row.region,
       category: row.category,
       severity: row.severity,
       verification: row.verification,
       primaryCve: row.primary_cve,
-      cves: JSON.parse(row.cves_json) as string[],
+      cves: parseStringArray(row.cves_json),
+      tags: parseStringArray(row.tags_json),
       dispatchState: row.dispatch_state,
+      deliveryAttempts: row.delivery_attempts ?? 0,
+      nextRetryAt: row.next_retry_at,
+      lastDeliveryError: row.last_delivery_error ?? deliveryLogs[0]?.errorMessage ?? null,
       telegramMessageId: row.telegram_message_id,
       firstSeenAt: row.first_seen_at,
       lastUpdatedAt: row.last_updated_at,
@@ -757,6 +1022,7 @@ export class SqliteNewsRepository implements NewsRepository {
         bodySnippet: a.body_text.slice(0, 1500),
         publishedAt: a.published_at,
       })),
+      deliveryLogs,
     };
   }
 
@@ -765,6 +1031,29 @@ export class SqliteNewsRepository implements NewsRepository {
       .prepare("SELECT COUNT(*) AS cnt FROM raw_articles WHERE status = 'pending'")
       .get() as { cnt: number };
     return row.cnt;
+  }
+
+  getAppState(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM app_state WHERE key = ? LIMIT 1')
+      .get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setAppState(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_state (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, value, new Date().toISOString());
+  }
+
+  deleteAppState(key: string): void {
+    this.db.prepare('DELETE FROM app_state WHERE key = ?').run(key);
   }
 
   appendAgentMessage(sessionId: string, role: 'user' | 'assistant', content: string): void {
@@ -819,15 +1108,20 @@ export class SqliteNewsRepository implements NewsRepository {
     return {
       id: row.id,
       headline: row.headline,
-      summaryLines: JSON.parse(row.summary_lines_json) as [string, string, string],
+      summaryLines: parseStringArray(row.summary_lines_json),
       region: row.region as IncidentRegion,
       category: row.category as IncidentCategory,
       severity: row.severity,
       verification: row.verification as VerificationStatus,
       primaryCve: row.primary_cve,
-      tokens: JSON.parse(row.tokens_json) as string[],
+      cves: parseStringArray(row.cves_json),
+      tags: parseStringArray(row.tags_json),
+      tokens: parseStringArray(row.tokens_json),
       telegramMessageId: row.telegram_message_id,
       dispatchState: row.dispatch_state as DispatchState,
+      deliveryAttempts: row.delivery_attempts ?? 0,
+      nextRetryAt: row.next_retry_at,
+      lastDeliveryError: row.last_delivery_error,
       firstSeenAt: row.first_seen_at,
       lastUpdatedAt: row.last_updated_at,
       sourceUrls: urlRows.map((u) => u.canonical_url),

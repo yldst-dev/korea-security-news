@@ -92,6 +92,7 @@ export interface AnalyzeArticleContext {
 
 export type DispatchState =
   | 'sent'
+  | 'queued'
   | 'held_unverified'
   | 'low_severity'
   | 'failed';
@@ -112,12 +113,51 @@ export interface StoredIncident {
   readonly severity: number;
   readonly verification: VerificationStatus;
   readonly primaryCve: string | null;
+  readonly cves: readonly string[];
+  readonly tags: readonly string[];
   readonly tokens: readonly string[];
   readonly telegramMessageId: number | null;
   readonly dispatchState: DispatchState;
+  readonly deliveryAttempts: number;
+  readonly nextRetryAt: string | null;
+  readonly lastDeliveryError: string | null;
   readonly firstSeenAt: string;
   readonly lastUpdatedAt: string;
   readonly sourceUrls: readonly string[];
+}
+
+export interface DeliveryLogRecord {
+  readonly id: number;
+  readonly incidentId: number;
+  readonly telegramMessageId: number | null;
+  readonly isReply: boolean;
+  readonly status: 'sent' | 'failed';
+  readonly errorMessage: string | null;
+  readonly sentAt: string;
+}
+
+export interface DeliveryDiagnostics {
+  readonly countsByState: Readonly<Record<DispatchState, number>>;
+  readonly sentLastHour: number;
+  readonly lastSuccessfulDeliveryAt: string | null;
+  readonly recentFailures: readonly {
+    readonly incidentId: number;
+    readonly headline: string;
+    readonly dispatchState: DispatchState;
+    readonly attempts: number;
+    readonly nextRetryAt: string | null;
+    readonly errorMessage: string | null;
+    readonly lastAttemptAt: string | null;
+  }[];
+}
+
+export interface ChannelHealthResult {
+  readonly ok: boolean;
+  readonly chatId: string;
+  readonly chatType?: string;
+  readonly chatTitle?: string;
+  readonly botStatus?: string;
+  readonly error?: string;
 }
 
 export interface SourceSyncState {

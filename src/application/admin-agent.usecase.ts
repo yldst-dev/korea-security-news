@@ -5,6 +5,7 @@ import type {
   ResponsesToolDefinition,
 } from '../domain/agent-types.js';
 import type {
+  ChannelHealthResult,
   DispatchState,
   IncidentCategory,
   IncidentRegion,
@@ -28,7 +29,9 @@ const TOOL_LABELS: Record<string, string> = {
   crawl_now: '보안 뉴스 즉시 크롤링',
   search_incidents: '저장된 보안 사건 검색',
   get_recent_incidents: '최근 보안 사건 조회',
-  get_incident_detail: '사건 원문 상세 조회',
+  get_incident_detail: '사건 원문·발송 이력 조회',
+  get_delivery_diagnostics: '채널 권한 및 발송 오류 진단',
+  retry_failed_deliveries: '실패·대기 사건 재발송',
   list_sources: '수집 출처 상태 확인',
   publish_incident_to_channel: '공개 채널에 사건 발행',
   read_memory: '장기 메모리 조회',
@@ -71,14 +74,15 @@ const AGENT_TOOLS: readonly ResponsesToolDefinition[] = [
   {
     type: 'function',
     name: 'get_recent_incidents',
-    description: '최근 저장된 보안 사건 목록을 조회합니다. dispatchState로 보류 중인 다크웹 제보(held_unverified)나 저위험 건만 필터링할 수 있습니다.',
+    description:
+      '최근 저장된 보안 사건 목록을 lastUpdatedAt 내림차순으로 조회합니다. dispatchState로 발송 완료(sent), 대기(queued), 실패(failed), 미확인 보류(held_unverified), 저위험(low_severity)을 필터링할 수 있습니다.',
     parameters: {
       type: 'object',
       properties: {
         limit: { type: 'integer', minimum: 1, maximum: 20 },
         dispatchState: {
           type: 'string',
-          enum: ['sent', 'held_unverified', 'low_severity', 'failed'],
+          enum: ['sent', 'queued', 'held_unverified', 'low_severity', 'failed'],
         },
       },
       additionalProperties: false,
@@ -87,13 +91,44 @@ const AGENT_TOOLS: readonly ResponsesToolDefinition[] = [
   {
     type: 'function',
     name: 'get_incident_detail',
-    description: '특정 incidentId의 상세 정보와 연결된 원문 기사 본문 발췌, 출처 링크를 조회합니다.',
+    description:
+      '특정 incidentId의 상세 정보, 연결된 원문 기사, 최근 Telegram 발송 시도 로그와 오류 원인을 조회합니다.',
     parameters: {
       type: 'object',
       properties: {
         incidentId: { type: 'integer', minimum: 1 },
       },
       required: ['incidentId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'get_delivery_diagnostics',
+    description:
+      'Telegram 공개 채널 연결·관리자 게시 권한 실시간 점검 결과, 상태별 사건 건수, 마지막 정상 발송 시각, 최근 실패 사건들의 구체적인 오류 원인과 재시도 일정을 조회합니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 25 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'retry_failed_deliveries',
+    description:
+      '발송 실패(failed) 또는 대기(queued) 상태인 사건을 공개 Telegram 채널에 즉시 재발송합니다. 관리자가 명시적으로 재발송을 요청했을 때만 호출하세요.',
+    parameters: {
+      type: 'object',
+      properties: {
+        incidentId: {
+          type: 'integer',
+          minimum: 1,
+          description: '특정 사건만 재발송할 때 지정 (생략 시 최근 실패·대기 사건 일괄 재발송)',
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -166,6 +201,18 @@ const AGENT_TOOLS: readonly ResponsesToolDefinition[] = [
   },
 ];
 
+function formatKstTimestamp(iso: string | null | undefined): string {
+  if (!iso) {
+    return '기록 없음';
+  }
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) {
+    return iso;
+  }
+  const kst = new Date(ms + 9 * 3600 * 1000).toISOString();
+  return `${kst.slice(0, 10)} ${kst.slice(11, 16)} KST`;
+}
+
 function formatCrawlStats(stats: SyncTickStats, scopeLabel: string): string {
   if (stats.skippedBusy) {
     return '이미 다른 크롤링 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요.';
@@ -175,7 +222,7 @@ function formatCrawlStats(stats: SyncTickStats, scopeLabel: string): string {
     `- 점검 출처: ${stats.sourcesPolled}개`,
     `- 수집 항목: ${stats.itemsFetched}건 (신규 대기열 ${stats.articlesQueued}건, 중복 제외 ${stats.duplicatesSkipped}건, 기간 경과 제외 ${stats.staleSkipped}건)`,
     `- LLM 분석: ${stats.articlesAnalyzed}건`,
-    `- 공개 채널 발송: ${stats.messagesSent}건`,
+    `- 공개 채널 발송: ${stats.messagesSent}건 (자동 재발송 ${stats.deliveriesRetried}건, 대기열 보관 ${stats.deliveriesQueued}건, 실패 ${stats.deliveriesFailed}건)`,
     `- 미확인 다크웹 보류: ${stats.heldUnverified}건`,
   ];
   if (stats.authPaused) {
@@ -189,7 +236,9 @@ function formatHelpText(): string {
     '[관리자 보안 에이전트 명령어]',
     '/crawl - 전체 출처 지금 즉시 크롤링',
     '/crawl <sourceId> - 지정 출처만 즉시 크롤링',
-    '/status - 게이트웨이, 대기열, 출처 오류 및 메모리 상태',
+    '/status - 게이트웨이, Telegram 채널 권한, 대기열, 출처 오류 상태',
+    '/failed - 발송 실패·대기 사건과 구체적 오류 원인 조회',
+    '/retry [사건ID] - 실패·대기 사건 즉시 재발송',
     '/recent [개수] - 최근 보안 사건 목록 (기본 5건)',
     '/held - 공개 보류 중인 다크웹 미확인 제보 목록',
     '/approve <사건ID> - 보류 사건을 공개 채널에 즉시 발행',
@@ -199,8 +248,8 @@ function formatHelpText(): string {
     '',
     '자연어로도 지시할 수 있습니다:',
     '- "지금 네이버 뉴스랑 보안뉴스만 크롤링해서 유출 건 정리해줘"',
+    '- "채널 발송 왜 안 되는지 원인 진단해줘"',
     '- "앞으로 Kubernetes, Spring, 국내 금융권 취약점을 더 중요하게 기억해줘"',
-    '- "최근 랜섬웨어 사건 검색해서 3번 사건 상세히 브리핑해줘"',
   ].join('\n');
 }
 
@@ -302,24 +351,93 @@ export class AdminAgentUseCase {
     }
 
     if (cmd === '/status') {
-      progress?.onStatus('게이트웨이와 수집 출처 상태를 확인하고 있습니다...');
-      const health = await this.agentLlm.healthCheck();
+      progress?.onStatus('게이트웨이, Telegram 채널 권한, 수집 출처 상태를 확인하고 있습니다...');
+      const [health, channelHealth] = await Promise.all([
+        this.agentLlm.healthCheck(),
+        this.notifier.checkChannelHealth
+          ? this.notifier.checkChannelHealth()
+          : Promise.resolve<ChannelHealthResult>({ ok: true, chatId: 'configured' }),
+      ]);
       const states = this.repository.listSourceStates();
       const failing = states.filter((s) => s.failCount > 0);
       const pendingCount = this.repository.getPendingCount();
-      const sentLastHour = this.repository.countSentLastHour();
-      const heldCount = this.repository.listRecentIncidents(30, 'held_unverified').length;
+      const diag = this.repository.getDeliveryDiagnostics(5);
       const snap = this.memoryStore.getSnapshot();
+
+      const channelLine = channelHealth.ok
+        ? `정상 (${channelHealth.chatTitle ?? channelHealth.chatId})`
+        : `오류 (${channelHealth.error ?? '원인 미상'})`;
 
       const lines = [
         '[시스템 상태]',
         `- codex-gateway: ${health.ok ? '정상' : '연결 실패'} / OAuth: ${health.oauth ? '정상' : '재로그인 필요'}`,
+        `- Telegram 공개 채널: ${channelLine}`,
         `- 크롤러 상태: ${this.syncNewsUseCase.isBusy() ? '수집 진행 중' : '대기 중'}`,
-        `- 분석 대기 기사: ${pendingCount}건 / 최근 1시간 발송: ${sentLastHour}건`,
-        `- 미확인 다크웹 보류: ${heldCount}건`,
+        `- 분석 대기 기사: ${pendingCount}건 / 최근 1시간 발송: ${diag.sentLastHour}건`,
+        `- 마지막 정상 발송: ${formatKstTimestamp(diag.lastSuccessfulDeliveryAt)}`,
+        `- 사건 발송 상태: 발송 ${diag.countsByState.sent}건 / 대기 ${diag.countsByState.queued}건 / 실패 ${diag.countsByState.failed}건 / 보류 ${diag.countsByState.held_unverified}건`,
         `- 오류 발생 출처: ${failing.length}개${failing.length > 0 ? ` (${failing.map((f) => `${f.sourceId}:${f.failCount}회${f.lastError ? `/${f.lastError.slice(0, 40)}` : ''}`).join(', ')})` : ''}`,
         `- 메모리 크기: USER.md ${snap.user.length}자 / MEMORY.md ${snap.memory.length}자`,
       ];
+
+      const firstFailure = diag.recentFailures[0];
+      if (firstFailure?.errorMessage) {
+        lines.push(`- 최근 발송 오류(#${firstFailure.incidentId}): ${firstFailure.errorMessage}`);
+      }
+      return lines.join('\n');
+    }
+
+    if (cmd === '/failed') {
+      progress?.onStatus('발송 실패 원인과 채널 상태를 진단하고 있습니다...');
+      const channelHealth: ChannelHealthResult = this.notifier.checkChannelHealth
+        ? await this.notifier.checkChannelHealth()
+        : { ok: true, chatId: 'configured' };
+      const diag = this.repository.getDeliveryDiagnostics(10);
+      const lines = [
+        '[발송 실패·대기 진단]',
+        `- 채널 상태: ${channelHealth.ok ? `정상 (${channelHealth.chatTitle ?? channelHealth.chatId})` : `오류 (${channelHealth.error ?? '원인 미상'})`}`,
+        `- 마지막 정상 발송: ${formatKstTimestamp(diag.lastSuccessfulDeliveryAt)}`,
+        `- 실패 ${diag.countsByState.failed}건 / 대기 ${diag.countsByState.queued}건 / 최근 1시간 발송 ${diag.sentLastHour}건`,
+      ];
+
+      if (diag.recentFailures.length === 0) {
+        lines.push('', '현재 발송 실패 또는 대기 중인 사건이 없습니다.');
+        return lines.join('\n');
+      }
+
+      lines.push('');
+      for (const item of diag.recentFailures) {
+        const retryInfo = item.nextRetryAt ? formatKstTimestamp(item.nextRetryAt) : '다음 주기 즉시';
+        lines.push(
+          `#${item.incidentId} [${item.dispatchState} · 시도 ${item.attempts}회] ${item.headline}`,
+          `  원인: ${item.errorMessage ?? '기록 없음'} | 다음 재시도: ${retryInfo}`,
+        );
+      }
+      lines.push('', '즉시 재발송하려면 /retry 또는 /retry <사건ID> 를 입력하세요.');
+      return lines.join('\n');
+    }
+
+    if (cmd === '/retry') {
+      progress?.onStatus('채널 상태를 점검하고 미발송 사건을 재발송하고 있습니다...');
+      const targetId = args[0] ? Number(args[0]) : undefined;
+      if (args[0] && (!Number.isInteger(targetId) || (targetId ?? 0) <= 0)) {
+        return '사용법: /retry 또는 /retry <사건ID>';
+      }
+      const res = await this.syncNewsUseCase.retryPendingDeliveries(targetId);
+      if (!res.channelHealth.ok) {
+        return `[재발송 중단] Telegram 채널 점검 실패: ${res.channelHealth.error ?? '원인 미상'}`;
+      }
+      if (res.attempted === 0 && !res.lastError) {
+        return '재발송할 실패·대기 사건이 없습니다.';
+      }
+      const lines = [
+        '[재발송 결과]',
+        `- 시도: ${res.attempted}건 / 성공: ${res.sent}건 / 실패: ${res.failed}건`,
+        `- 남은 1시간 발송 여유: ${res.remainingHourlyBudget}건`,
+      ];
+      if (res.lastError) {
+        lines.push(`- 오류: ${res.lastError}`);
+      }
       return lines.join('\n');
     }
 
@@ -380,10 +498,11 @@ export class AdminAgentUseCase {
       '=== 에이전트 동작 규칙 ===',
       `- 현재 시각(KST): ${kstNow}`,
       `- 사용 가능한 sourceId 목록: ${sourceIds}`,
-      '- 실시간 크롤링, 사건 검색, 원문 상세 확인, 출처 상태 확인이 필요하면 반드시 제공된 도구를 호출하고 결과를 바탕으로 사실만 답하세요.',
+      '- 실시간 크롤링, 사건 검색, 원문 상세 확인, 출처 상태 확인, 발송 실패 원인 진단이 필요하면 반드시 제공된 도구를 호출하고 결과를 바탕으로 사실만 답하세요.',
+      '- 발송이 안 되거나 실패 기록을 점검할 때는 반드시 get_delivery_diagnostics 도구를 호출해 채널 권한, 마지막 정상 발송 시각, 구체적 Telegram 오류 원인을 확인하세요.',
       '- 관리자가 앞으로의 관심 주제, 추적할 기업·기술 스택, 알림 선호를 말하면 update_user_profile 도구로 USER.md에 저장하고 저장 사실을 알려주세요.',
       '- 계속 추적할 사건이나 운영 메모가 생기면 update_memory 도구로 MEMORY.md에 기록하세요.',
-      '- publish_incident_to_channel 도구는 관리자가 공개 채널 발행을 명시적으로 요청했을 때만 호출하세요.',
+      '- publish_incident_to_channel과 retry_failed_deliveries 도구는 관리자가 공개 채널 발행 또는 재발송을 명시적으로 요청했을 때만 호출하세요.',
       '- 응답은 Telegram 모바일에서 읽기 쉽게 군더더기 없는 자연스러운 한국어 존댓말로 작성하세요.',
     ].join('\n');
 
@@ -547,6 +666,7 @@ export class AdminAgentUseCase {
           : undefined;
       const list = this.repository.listRecentIncidents(limit, state);
       return {
+        sortedBy: 'lastUpdatedAt DESC',
         count: list.length,
         incidents: list.map((i) => ({
           id: i.id,
@@ -558,7 +678,11 @@ export class AdminAgentUseCase {
           verification: i.verification,
           primaryCve: i.primaryCve,
           dispatchState: i.dispatchState,
+          deliveryAttempts: i.deliveryAttempts,
+          nextRetryAt: i.nextRetryAt,
+          lastDeliveryError: i.lastDeliveryError,
           firstSeenAt: i.firstSeenAt,
+          lastUpdatedAt: i.lastUpdatedAt,
         })),
       };
     }
@@ -570,6 +694,20 @@ export class AdminAgentUseCase {
         return { error: `Incident #${id} not found` };
       }
       return detail;
+    }
+
+    if (name === 'get_delivery_diagnostics') {
+      const limit = typeof args.limit === 'number' ? args.limit : 15;
+      const channelHealth: ChannelHealthResult = this.notifier.checkChannelHealth
+        ? await this.notifier.checkChannelHealth()
+        : { ok: true, chatId: 'configured' };
+      const diagnostics = this.repository.getDeliveryDiagnostics(limit);
+      return { channelHealth, diagnostics };
+    }
+
+    if (name === 'retry_failed_deliveries') {
+      const id = typeof args.incidentId === 'number' ? args.incidentId : undefined;
+      return this.syncNewsUseCase.retryPendingDeliveries(id);
     }
 
     if (name === 'list_sources') {
@@ -640,30 +778,46 @@ export class AdminAgentUseCase {
     }
 
     const firstArticle = detail.articles[0];
-    const res = await this.notifier.publishIncident({
-      incidentId: detail.id,
-      headline: detail.headline,
-      summaryLines: detail.summaryLines,
-      region: detail.region as IncidentRegion,
-      category: detail.category as IncidentCategory,
-      severity: detail.severity,
-      verification: detail.verification as VerificationStatus,
-      cves: detail.cves,
-      tags: [detail.category.replace('/', '_')],
-      sourceName: firstArticle?.sourceName ?? '관리자 승인',
-      sourceUrl: firstArticle?.canonicalUrl ?? 'https://www.boho.or.kr',
-      publishedAt: firstArticle?.publishedAt ?? detail.firstSeenAt,
-      replyToMessageId: null,
-      isUpdate: false,
-    });
+    try {
+      const res = await this.notifier.publishIncident({
+        incidentId: detail.id,
+        headline: detail.headline,
+        summaryLines: detail.summaryLines,
+        region: detail.region as IncidentRegion,
+        category: detail.category as IncidentCategory,
+        severity: detail.severity,
+        verification: detail.verification as VerificationStatus,
+        cves: detail.cves,
+        tags: detail.tags.length > 0 ? detail.tags : [detail.category.replace('/', '_')],
+        sourceName: firstArticle?.sourceName ?? '관리자 승인',
+        sourceUrl: firstArticle?.canonicalUrl ?? 'https://www.boho.or.kr',
+        publishedAt: firstArticle?.publishedAt ?? detail.firstSeenAt,
+        replyToMessageId: null,
+        isUpdate: false,
+      });
 
-    this.repository.recordDelivery(detail.id, res.messageId, false, 'sent', null);
-    this.repository.updateIncidentAfterDispatch(detail.id, 'sent', res.messageId);
+      this.repository.recordDelivery(detail.id, res.messageId, false, 'sent', null);
+      this.repository.updateIncidentAfterDispatch(detail.id, 'sent', res.messageId);
 
-    return {
-      ok: true,
-      messageId: res.messageId,
-      message: `사건 #${detail.id} ("${detail.headline}")을(를) 공개 Telegram 채널에 발행했습니다.`,
-    };
+      return {
+        ok: true,
+        messageId: res.messageId,
+        message: `사건 #${detail.id} ("${detail.headline}")을(를) 공개 Telegram 채널에 발행했습니다.`,
+      };
+    } catch (err) {
+      const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      this.repository.recordDelivery(detail.id, null, false, 'failed', errorMessage);
+      this.repository.updateIncidentDeliveryFailure(
+        detail.id,
+        detail.deliveryAttempts + 1,
+        null,
+        errorMessage,
+        'failed',
+      );
+      return {
+        ok: false,
+        message: `사건 #${detail.id} 발행에 실패했습니다 (원인: ${errorMessage}).`,
+      };
+    }
   }
 }
