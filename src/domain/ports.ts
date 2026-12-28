@@ -76,12 +76,28 @@ export interface NewsRepository {
   getSourceState(sourceId: string): SourceSyncState | null;
   upsertSourceState(state: SourceSyncState): void;
   hasCanonicalUrl(canonicalUrl: string): boolean;
-  hasContentHash(contentHash: string, withinHours: number): boolean;
+  hasContentHash(contentHash: string, withinHours?: number): boolean;
   insertArticle(article: ExtractedArticle, status: ArticleStatus): number;
   updateArticleStatus(articleId: number, status: ArticleStatus): void;
+  expireStalePendingArticles(maxAgeHours: number): number;
   getPendingArticles(limit: number, sourceIds?: readonly string[]): PendingArticleRecord[];
-  findRecentIncidentByCve(cve: string, withinDays: number): StoredIncident | null;
-  findRecentIncidentCandidates(tokens: readonly string[], withinHours: number, limit: number): StoredIncident[];
+  findRecentIncidentByCve(cve: string, withinDays?: number): StoredIncident | null;
+  findRecentIncidentCandidates(
+    tokens: readonly string[],
+    withinHours: number,
+    limit: number,
+  ): StoredIncident[];
+  findIncidentsByEntities(
+    entities: readonly string[],
+    withinDays: number,
+    limit: number,
+  ): StoredIncident[];
+  findIncidentsBySimHash(
+    hi: number,
+    lo: number,
+    maxHamming: number,
+    limit: number,
+  ): Array<{ readonly incident: StoredIncident; readonly hamming: number }>;
   createIncident(
     analysis: SecurityAnalysis,
     article: ExtractedArticle,

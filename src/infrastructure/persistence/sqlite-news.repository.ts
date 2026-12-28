@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AgentChatMessage, IncidentDetailRecord } from '../../domain/agent-types.js';
+import { isWithinFreshnessWindow } from '../../domain/dates.js';
 import type {
   ArticleStatus,
   DeliveryDiagnostics,
@@ -19,29 +20,91 @@ import type {
   StoredIncident,
   VerificationStatus,
 } from '../../domain/entities.js';
-import { tokenizeForSimilarity } from '../../domain/keywords.js';
+import {
+  computeSimHash64,
+  extractCves,
+  extractEntities,
+  hammingDistance64,
+  splitSimHashBands,
+  tokenizeForSimilarity,
+} from '../../domain/keywords.js';
 import type { NewsRepository } from '../../domain/ports.js';
 
+const FTS_RESERVED_WORDS = new Set(['and', 'or', 'not', 'near']);
+
+const VERIFICATION_RANK: Record<VerificationStatus, number> = {
+  unverified: 1,
+  press: 2,
+  official: 3,
+};
+
 function sanitizeFtsToken(token: string): string | null {
-  const cleaned = token.replace(/[^\p{L}\p{N}_]/gu, '').trim();
+  const cleaned = token
+    .trim()
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+    .replace(/[^\p{L}\p{N}._-]/gu, '')
+    .replace(/^[-._]+|[-._]+$/g, '');
   if (cleaned.length < 2) {
     return null;
   }
-  return `"${cleaned}"`;
+  if (FTS_RESERVED_WORDS.has(cleaned.toLowerCase())) {
+    return null;
+  }
+  const escaped = cleaned.replace(/"/g, '""');
+  return `"${escaped}"`;
 }
 
-function buildFtsMatchQuery(tokens: readonly string[]): string | null {
+function buildFtsMatchQuery(tokens: readonly string[], maxTokens = 24): string | null {
+  const prioritized = [...tokens].sort((a, b) => {
+    const score = (t: string): number => {
+      if (t.startsWith('cve-') || t.startsWith('cve:')) {
+        return 0;
+      }
+      if (t.length >= 3) {
+        return 1;
+      }
+      return 2;
+    };
+    return score(a) - score(b);
+  });
+
+  const seen = new Set<string>();
   const safeTokens: string[] = [];
-  for (const token of tokens) {
-    const safe = sanitizeFtsToken(token);
-    if (safe) {
-      safeTokens.push(safe);
+  for (const raw of prioritized) {
+    const normalized = raw.startsWith('cve:') ? raw.slice(4) : raw;
+    const safe = sanitizeFtsToken(normalized);
+    if (!safe || seen.has(safe)) {
+      continue;
     }
-    if (safeTokens.length >= 16) {
+    seen.add(safe);
+    safeTokens.push(safe);
+    if (safeTokens.length >= maxTokens) {
       break;
     }
   }
   return safeTokens.length > 0 ? safeTokens.join(' OR ') : null;
+}
+
+function sanitizeFtsIndexText(tokens: readonly string[]): string {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tokens) {
+    const token = raw
+      .trim()
+      .replace(/^cve:/i, '')
+      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+      .replace(/[^\p{L}\p{N}._-]/gu, '')
+      .replace(/^[-._]+|[-._]+$/g, '');
+    if (token.length < 2) {
+      continue;
+    }
+    const lower = token.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      cleaned.push(lower);
+    }
+  }
+  return cleaned.join(' ');
 }
 
 function parseStringArray(raw: string | null | undefined): string[] {
@@ -56,6 +119,16 @@ function parseStringArray(raw: string | null | undefined): string[] {
   }
 }
 
+function pickHigherVerification(
+  current: VerificationStatus,
+  incoming?: VerificationStatus,
+): VerificationStatus {
+  if (!incoming) {
+    return current;
+  }
+  return VERIFICATION_RANK[incoming] >= VERIFICATION_RANK[current] ? incoming : current;
+}
+
 interface IncidentRow {
   id: number;
   headline: string;
@@ -68,6 +141,10 @@ interface IncidentRow {
   cves_json: string;
   tags_json: string | null;
   tokens_json: string;
+  entities_json: string | null;
+  simhash_hi: number | null;
+  simhash_lo: number | null;
+  source_published_at: string | null;
   telegram_message_id: number | null;
   dispatch_state: string;
   delivery_attempts: number | null;
@@ -93,6 +170,22 @@ interface PendingArticleRow {
   tokens_json: string;
 }
 
+const INCIDENT_SELECT_COLUMNS = `
+  id, headline, summary_lines_json, region, category, severity,
+  verification, primary_cve, cves_json, tags_json, tokens_json,
+  entities_json, simhash_hi, simhash_lo, source_published_at,
+  telegram_message_id, dispatch_state, delivery_attempts,
+  next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+`;
+
+const INCIDENT_JOIN_COLUMNS = `
+  i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
+  i.verification, i.primary_cve, i.cves_json, i.tags_json, i.tokens_json,
+  i.entities_json, i.simhash_hi, i.simhash_lo, i.source_published_at,
+  i.telegram_message_id, i.dispatch_state, i.delivery_attempts,
+  i.next_retry_at, i.last_delivery_error, i.first_seen_at, i.last_updated_at
+`;
+
 export class SqliteNewsRepository implements NewsRepository {
   private readonly db: DatabaseSync;
 
@@ -109,6 +202,11 @@ export class SqliteNewsRepository implements NewsRepository {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS sources (
         source_id TEXT PRIMARY KEY,
@@ -141,6 +239,7 @@ export class SqliteNewsRepository implements NewsRepository {
 
       CREATE INDEX IF NOT EXISTS idx_raw_articles_hash ON raw_articles(content_hash);
       CREATE INDEX IF NOT EXISTS idx_raw_articles_status ON raw_articles(status, fetched_at);
+      CREATE INDEX IF NOT EXISTS idx_raw_articles_status_pub ON raw_articles(status, published_at DESC, fetched_at ASC);
 
       CREATE TABLE IF NOT EXISTS incidents (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +253,14 @@ export class SqliteNewsRepository implements NewsRepository {
         cves_json TEXT NOT NULL,
         tags_json TEXT NOT NULL DEFAULT '[]',
         tokens_json TEXT NOT NULL,
+        entities_json TEXT NOT NULL DEFAULT '[]',
+        simhash_hi INTEGER,
+        simhash_lo INTEGER,
+        simhash_b0 INTEGER,
+        simhash_b1 INTEGER,
+        simhash_b2 INTEGER,
+        simhash_b3 INTEGER,
+        source_published_at TEXT,
         telegram_message_id INTEGER,
         dispatch_state TEXT NOT NULL,
         delivery_attempts INTEGER NOT NULL DEFAULT 0,
@@ -165,11 +272,22 @@ export class SqliteNewsRepository implements NewsRepository {
 
       CREATE INDEX IF NOT EXISTS idx_incidents_cve ON incidents(primary_cve, first_seen_at);
       CREATE INDEX IF NOT EXISTS idx_incidents_seen ON incidents(first_seen_at);
+      CREATE INDEX IF NOT EXISTS idx_incidents_last_updated ON incidents(last_updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_incidents_dispatch_updated ON incidents(dispatch_state, last_updated_at DESC);
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS incidents_fts USING fts5(
-        incident_id UNINDEXED,
-        search_text
+      CREATE TABLE IF NOT EXISTS incident_entities (
+        entity TEXT NOT NULL,
+        incident_id INTEGER NOT NULL,
+        is_cve INTEGER NOT NULL DEFAULT 0,
+        first_seen_at TEXT NOT NULL,
+        PRIMARY KEY (entity, incident_id),
+        FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE CASCADE
       );
+
+      CREATE INDEX IF NOT EXISTS idx_incident_entities_lookup
+        ON incident_entities(entity, is_cve DESC, first_seen_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_incident_entities_inc
+        ON incident_entities(incident_id);
 
       CREATE TABLE IF NOT EXISTS incident_articles (
         incident_id INTEGER NOT NULL,
@@ -214,6 +332,7 @@ export class SqliteNewsRepository implements NewsRepository {
 
     this.ensureSourceColumns();
     this.ensureIncidentColumns();
+    this.ensureFtsAndBackfill();
   }
 
   private ensureSourceColumns(): void {
@@ -245,9 +364,218 @@ export class SqliteNewsRepository implements NewsRepository {
     if (!existing.has('last_delivery_error')) {
       this.db.exec('ALTER TABLE incidents ADD COLUMN last_delivery_error TEXT');
     }
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_incidents_dispatch ON incidents(dispatch_state, next_retry_at, first_seen_at)',
+    if (!existing.has('entities_json')) {
+      this.db.exec("ALTER TABLE incidents ADD COLUMN entities_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!existing.has('simhash_hi')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN simhash_hi INTEGER');
+    }
+    if (!existing.has('simhash_lo')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN simhash_lo INTEGER');
+    }
+    if (!existing.has('simhash_b0')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN simhash_b0 INTEGER');
+    }
+    if (!existing.has('simhash_b1')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN simhash_b1 INTEGER');
+    }
+    if (!existing.has('simhash_b2')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN simhash_b2 INTEGER');
+    }
+    if (!existing.has('simhash_b3')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN simhash_b3 INTEGER');
+    }
+    if (!existing.has('source_published_at')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN source_published_at TEXT');
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_incidents_dispatch ON incidents(dispatch_state, next_retry_at, first_seen_at);
+      CREATE INDEX IF NOT EXISTS idx_incidents_sh_b0 ON incidents(simhash_b0) WHERE simhash_b0 IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_incidents_sh_b1 ON incidents(simhash_b1) WHERE simhash_b1 IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_incidents_sh_b2 ON incidents(simhash_b2) WHERE simhash_b2 IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_incidents_sh_b3 ON incidents(simhash_b3) WHERE simhash_b3 IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_incidents_source_pub ON incidents(dispatch_state, source_published_at);
+    `);
+  }
+
+  private ensureFtsAndBackfill(): void {
+    const ftsMeta = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'incidents_fts'")
+      .get() as { sql?: string } | undefined;
+
+    const ftsNeedsUpgrade =
+      !ftsMeta?.sql ||
+      !ftsMeta.sql.includes('entities_text') ||
+      !ftsMeta.sql.includes("tokenchars '-._'");
+
+    if (ftsNeedsUpgrade) {
+      this.db.exec(`
+        DROP TABLE IF EXISTS incidents_fts;
+        CREATE VIRTUAL TABLE incidents_fts USING fts5(
+          incident_id UNINDEXED,
+          entities_text,
+          title_text,
+          body_text,
+          tokenize="unicode61 remove_diacritics 1 tokenchars '-._'"
+        );
+      `);
+      this.db.prepare("DELETE FROM schema_meta WHERE key = 'dedup_v2_backfilled'").run();
+    }
+
+    const backfilled = this.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'dedup_v2_backfilled'")
+      .get() as { value: string } | undefined;
+
+    if (backfilled?.value === '1') {
+      return;
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, headline, summary_lines_json, primary_cve, cves_json, tokens_json, first_seen_at
+         FROM incidents
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: number;
+      headline: string;
+      summary_lines_json: string;
+      primary_cve: string | null;
+      cves_json: string;
+      tokens_json: string;
+      first_seen_at: string;
+    }>;
+
+    const linkedArticlesStmt = this.db.prepare(
+      `SELECT r.title, r.body_text, r.published_at, r.extracted_cves_json
+       FROM incident_articles ia
+       JOIN raw_articles r ON r.id = ia.article_id
+       WHERE ia.incident_id = ?
+       ORDER BY r.published_at ASC`,
     );
+
+    const updateIncidentStmt = this.db.prepare(
+      `UPDATE incidents
+       SET tokens_json = ?,
+           entities_json = ?,
+           simhash_hi = ?,
+           simhash_lo = ?,
+           simhash_b0 = ?,
+           simhash_b1 = ?,
+           simhash_b2 = ?,
+           simhash_b3 = ?,
+           source_published_at = ?
+       WHERE id = ?`,
+    );
+
+    const deleteFtsStmt = this.db.prepare('DELETE FROM incidents_fts WHERE incident_id = ?');
+    const insertFtsStmt = this.db.prepare(
+      'INSERT INTO incidents_fts (incident_id, entities_text, title_text, body_text) VALUES (?, ?, ?, ?)',
+    );
+    const insertEntityStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO incident_entities (entity, incident_id, is_cve, first_seen_at)
+       VALUES (?, ?, ?, ?)`,
+    );
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of rows) {
+        const summaries = parseStringArray(row.summary_lines_json);
+        const summaryText = summaries.join(' ');
+        const linked = linkedArticlesStmt.all(row.id) as Array<{
+          title: string;
+          body_text: string;
+          published_at: string;
+          extracted_cves_json: string;
+        }>;
+
+        const cveSet = new Set<string>(parseStringArray(row.cves_json).map((c) => c.toUpperCase()));
+        if (row.primary_cve) {
+          cveSet.add(row.primary_cve.toUpperCase());
+        }
+        const linkedTitles: string[] = [];
+        const linkedBodies: string[] = [];
+        let earliestPublishedAt: string | null = null;
+
+        for (const art of linked) {
+          if (art.title) {
+            linkedTitles.push(art.title);
+          }
+          if (art.body_text) {
+            linkedBodies.push(art.body_text.slice(0, 400));
+          }
+          for (const c of parseStringArray(art.extracted_cves_json)) {
+            cveSet.add(c.toUpperCase());
+          }
+          if (
+            art.published_at &&
+            !Number.isNaN(Date.parse(art.published_at)) &&
+            (!earliestPublishedAt || art.published_at < earliestPublishedAt)
+          ) {
+            earliestPublishedAt = art.published_at;
+          }
+        }
+
+        const allCves = [
+          ...new Set([
+            ...cveSet,
+            ...extractCves(`${row.headline} ${summaryText} ${linkedTitles.join(' ')}`),
+          ]),
+        ];
+
+        const combinedTitles = [row.headline, ...linkedTitles].join(' ');
+        const combinedLead = [summaryText, ...linkedBodies].join(' ').slice(0, 600);
+        const entities = extractEntities(combinedTitles, combinedLead, allCves);
+        const mergedTokens = [
+          ...new Set([
+            ...tokenizeForSimilarity(row.headline, summaryText, allCves),
+            ...tokenizeForSimilarity(linkedTitles.join(' '), combinedLead, allCves),
+            ...parseStringArray(row.tokens_json),
+          ]),
+        ].slice(0, 90);
+
+        const simhash = computeSimHash64(row.headline, combinedLead, entities);
+        const [b0, b1, b2, b3] = splitSimHashBands(simhash);
+        const sourcePublishedAt = earliestPublishedAt ?? row.first_seen_at;
+
+        updateIncidentStmt.run(
+          JSON.stringify(mergedTokens),
+          JSON.stringify(entities),
+          simhash.hi,
+          simhash.lo,
+          b0,
+          b1,
+          b2,
+          b3,
+          sourcePublishedAt,
+          row.id,
+        );
+
+        for (const entity of entities) {
+          insertEntityStmt.run(entity, row.id, entity.startsWith('cve:') ? 1 : 0, row.first_seen_at);
+        }
+
+        const entitiesText = sanitizeFtsIndexText([...allCves, ...entities]);
+        const titleText = sanitizeFtsIndexText(
+          tokenizeForSimilarity(combinedTitles, '', allCves),
+        );
+        const bodyText = sanitizeFtsIndexText(mergedTokens);
+
+        deleteFtsStmt.run(String(row.id));
+        insertFtsStmt.run(String(row.id), entitiesText, titleText, bodyText);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO schema_meta (key, value) VALUES ('dedup_v2_backfilled', '1')
+           ON CONFLICT(key) DO UPDATE SET value = '1'`,
+        )
+        .run();
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   getSourceState(sourceId: string): SourceSyncState | null {
@@ -322,7 +650,13 @@ export class SqliteNewsRepository implements NewsRepository {
     return row !== undefined;
   }
 
-  hasContentHash(contentHash: string, withinHours: number): boolean {
+  hasContentHash(contentHash: string, withinHours?: number): boolean {
+    if (withinHours === undefined) {
+      const row = this.db
+        .prepare('SELECT 1 AS hit FROM raw_articles WHERE content_hash = ? LIMIT 1')
+        .get(contentHash);
+      return row !== undefined;
+    }
     const cutoff = new Date(Date.now() - withinHours * 3600 * 1000).toISOString();
     const row = this.db
       .prepare(
@@ -371,9 +705,35 @@ export class SqliteNewsRepository implements NewsRepository {
   }
 
   updateArticleStatus(articleId: number, status: ArticleStatus): void {
-    this.db
-      .prepare('UPDATE raw_articles SET status = ? WHERE id = ?')
-      .run(status, articleId);
+    this.db.prepare('UPDATE raw_articles SET status = ? WHERE id = ?').run(status, articleId);
+  }
+
+  expireStalePendingArticles(maxAgeHours: number): number {
+    const pendingRows = this.db
+      .prepare("SELECT id, published_at FROM raw_articles WHERE status = 'pending'")
+      .all() as Array<{ id: number; published_at: string }>;
+
+    const nowMs = Date.now();
+    const staleIds = pendingRows
+      .filter((row) => !isWithinFreshnessWindow(row.published_at, maxAgeHours, nowMs))
+      .map((row) => row.id);
+
+    if (staleIds.length === 0) {
+      return 0;
+    }
+
+    const updateStmt = this.db.prepare("UPDATE raw_articles SET status = 'dropped' WHERE id = ?");
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of staleIds) {
+        updateStmt.run(id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return staleIds.length;
   }
 
   getPendingArticles(limit: number, sourceIds?: readonly string[]): PendingArticleRecord[] {
@@ -387,7 +747,7 @@ export class SqliteNewsRepository implements NewsRepository {
                   content_hash, published_at, extracted_cves_json, tokens_json
            FROM raw_articles
            WHERE status = 'pending' AND source_id IN (${placeholders})
-           ORDER BY fetched_at ASC
+           ORDER BY published_at DESC, fetched_at ASC
            LIMIT ?`,
         )
         .all(...sourceIds, limit) as unknown as PendingArticleRow[];
@@ -399,7 +759,7 @@ export class SqliteNewsRepository implements NewsRepository {
                   content_hash, published_at, extracted_cves_json, tokens_json
            FROM raw_articles
            WHERE status = 'pending'
-           ORDER BY fetched_at ASC
+           ORDER BY published_at DESC, fetched_at ASC
            LIMIT ?`,
         )
         .all(limit) as unknown as PendingArticleRow[];
@@ -424,19 +784,59 @@ export class SqliteNewsRepository implements NewsRepository {
     }));
   }
 
-  findRecentIncidentByCve(cve: string, withinDays: number): StoredIncident | null {
-    const cutoff = new Date(Date.now() - withinDays * 86400 * 1000).toISOString();
+  findRecentIncidentByCve(cve: string, withinDays?: number): StoredIncident | null {
     const upper = cve.toUpperCase();
+    const entityKey = `cve:${upper}`;
+
+    if (withinDays === undefined) {
+      const viaEntity = this.db
+        .prepare(
+          `SELECT ${INCIDENT_JOIN_COLUMNS}
+           FROM incident_entities ie
+           JOIN incidents i ON i.id = ie.incident_id
+           WHERE ie.entity = ?
+           ORDER BY CASE WHEN i.dispatch_state = 'sent' THEN 0 ELSE 1 END ASC, i.last_updated_at DESC
+           LIMIT 1`,
+        )
+        .get(entityKey) as unknown as IncidentRow | undefined;
+      if (viaEntity) {
+        return this.mapIncidentRow(viaEntity);
+      }
+
+      const fallback = this.db
+        .prepare(
+          `SELECT ${INCIDENT_SELECT_COLUMNS}
+           FROM incidents
+           WHERE primary_cve = ? OR cves_json LIKE ?
+           ORDER BY CASE WHEN dispatch_state = 'sent' THEN 0 ELSE 1 END ASC, last_updated_at DESC
+           LIMIT 1`,
+        )
+        .get(upper, `%"${upper}"%`) as unknown as IncidentRow | undefined;
+      return fallback ? this.mapIncidentRow(fallback) : null;
+    }
+
+    const cutoff = new Date(Date.now() - withinDays * 86400 * 1000).toISOString();
+    const viaEntity = this.db
+      .prepare(
+        `SELECT ${INCIDENT_JOIN_COLUMNS}
+         FROM incident_entities ie
+         JOIN incidents i ON i.id = ie.incident_id
+         WHERE ie.entity = ? AND i.last_updated_at >= ?
+         ORDER BY CASE WHEN i.dispatch_state = 'sent' THEN 0 ELSE 1 END ASC, i.last_updated_at DESC
+         LIMIT 1`,
+      )
+      .get(entityKey, cutoff) as unknown as IncidentRow | undefined;
+    if (viaEntity) {
+      return this.mapIncidentRow(viaEntity);
+    }
+
     const row = this.db
       .prepare(
-        `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, cves_json, tags_json, tokens_json,
-                telegram_message_id, dispatch_state, delivery_attempts,
-                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+        `SELECT ${INCIDENT_SELECT_COLUMNS}
          FROM incidents
-         WHERE first_seen_at >= ?
+         WHERE last_updated_at >= ?
            AND (primary_cve = ? OR cves_json LIKE ?)
-         ORDER BY first_seen_at DESC
+         ORDER BY CASE WHEN dispatch_state = 'sent' THEN 0 ELSE 1 END ASC, last_updated_at DESC
          LIMIT 1`,
       )
       .get(cutoff, upper, `%"${upper}"%`) as unknown as IncidentRow | undefined;
@@ -453,23 +853,100 @@ export class SqliteNewsRepository implements NewsRepository {
     if (!matchQuery) {
       return [];
     }
+    const safeLimit = Math.max(1, Math.min(limit, 50));
     const cutoff = new Date(Date.now() - withinHours * 3600 * 1000).toISOString();
     const rows = this.db
       .prepare(
-        `SELECT i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
-                i.verification, i.primary_cve, i.cves_json, i.tags_json, i.tokens_json,
-                i.telegram_message_id, i.dispatch_state, i.delivery_attempts,
-                i.next_retry_at, i.last_delivery_error, i.first_seen_at, i.last_updated_at
+        `SELECT ${INCIDENT_JOIN_COLUMNS}
          FROM incidents_fts f
          JOIN incidents i ON i.id = CAST(f.incident_id AS INTEGER)
          WHERE incidents_fts MATCH ?
-           AND i.first_seen_at >= ?
-         ORDER BY bm25(incidents_fts)
+           AND i.last_updated_at >= ?
+         ORDER BY bm25(incidents_fts, 0.0, 10.0, 5.0, 2.0) ASC
          LIMIT ?`,
       )
-      .all(matchQuery, cutoff, limit) as unknown as IncidentRow[];
+      .all(matchQuery, cutoff, safeLimit) as unknown as IncidentRow[];
 
     return rows.map((row) => this.mapIncidentRow(row));
+  }
+
+  findIncidentsByEntities(
+    entities: readonly string[],
+    withinDays: number,
+    limit: number,
+  ): StoredIncident[] {
+    const unique = [...new Set(entities.map((e) => e.trim()).filter(Boolean))].slice(0, 24);
+    if (unique.length === 0) {
+      return [];
+    }
+    const safeLimit = Math.max(1, Math.min(limit, 50));
+    const cutoff = new Date(Date.now() - withinDays * 86400 * 1000).toISOString();
+    const placeholders = unique.map(() => '?').join(', ');
+
+    const rows = this.db
+      .prepare(
+        `SELECT ${INCIDENT_JOIN_COLUMNS}
+         FROM incident_entities ie
+         JOIN incidents i ON i.id = ie.incident_id
+         WHERE ie.entity IN (${placeholders})
+           AND (ie.is_cve = 1 OR i.last_updated_at >= ?)
+         GROUP BY i.id
+         ORDER BY SUM(CASE WHEN ie.is_cve = 1 THEN 4 ELSE 1 END) DESC, i.last_updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...unique, cutoff, safeLimit) as unknown as IncidentRow[];
+
+    return rows.map((row) => this.mapIncidentRow(row));
+  }
+
+  findIncidentsBySimHash(
+    hi: number,
+    lo: number,
+    maxHamming: number,
+    limit: number,
+  ): Array<{ readonly incident: StoredIncident; readonly hamming: number }> {
+    const [b0, b1, b2, b3] = splitSimHashBands({ hi, lo });
+    const safeLimit = Math.max(1, Math.min(limit, 50));
+
+    const rows = this.db
+      .prepare(
+        `SELECT ${INCIDENT_SELECT_COLUMNS}
+         FROM incidents
+         WHERE id IN (
+           SELECT id FROM (
+             SELECT id FROM incidents WHERE simhash_b0 = ?
+             UNION
+             SELECT id FROM incidents WHERE simhash_b1 = ?
+             UNION
+             SELECT id FROM incidents WHERE simhash_b2 = ?
+             UNION
+             SELECT id FROM incidents WHERE simhash_b3 = ?
+           )
+         )
+         ORDER BY last_updated_at DESC
+         LIMIT 200`,
+      )
+      .all(b0, b1, b2, b3) as unknown as IncidentRow[];
+
+    const hits: Array<{ incident: StoredIncident; hamming: number }> = [];
+    for (const row of rows) {
+      if (row.simhash_hi === null || row.simhash_lo === null) {
+        continue;
+      }
+      const hamming = hammingDistance64(
+        { hi, lo },
+        { hi: row.simhash_hi >>> 0, lo: row.simhash_lo >>> 0 },
+      );
+      if (hamming <= maxHamming) {
+        hits.push({ incident: this.mapIncidentRow(row), hamming });
+      }
+    }
+
+    hits.sort(
+      (a, b) =>
+        a.hamming - b.hamming || b.incident.lastUpdatedAt.localeCompare(a.incident.lastUpdatedAt),
+    );
+    return hits.slice(0, safeLimit);
   }
 
   createIncident(
@@ -481,17 +958,28 @@ export class SqliteNewsRepository implements NewsRepository {
     const nowIso = new Date().toISOString();
     const allCves = [...new Set([...article.extractedCves, ...analysis.cves])];
     const primaryCve = allCves[0] ?? null;
-    const koreanTokens = tokenizeForSimilarity(analysis.headline, '', allCves);
-    const mergedTokens = [...new Set([...article.tokens, ...koreanTokens])].slice(0, 75);
+    const summaryText = analysis.summaryLines.join(' ');
+    const koreanTokens = tokenizeForSimilarity(analysis.headline, summaryText, allCves);
+    const mergedTokens = [...new Set([...koreanTokens, ...article.tokens])].slice(0, 90);
+    const combinedTitles = `${analysis.headline} ${article.title}`;
+    const combinedLead = `${summaryText} ${article.body.slice(0, 400)}`;
+    const entities = extractEntities(combinedTitles, combinedLead, allCves);
+    const simhash = computeSimHash64(analysis.headline, combinedLead, entities);
+    const [b0, b1, b2, b3] = splitSimHashBands(simhash);
+    const sourcePublishedAt =
+      article.publishedAt && !Number.isNaN(Date.parse(article.publishedAt))
+        ? article.publishedAt
+        : nowIso;
 
     const result = this.db
       .prepare(
         `INSERT INTO incidents (
            headline, summary_lines_json, region, category, severity,
            verification, primary_cve, cves_json, tags_json, tokens_json,
-           telegram_message_id, dispatch_state, delivery_attempts,
+           entities_json, simhash_hi, simhash_lo, simhash_b0, simhash_b1, simhash_b2, simhash_b3,
+           source_published_at, telegram_message_id, dispatch_state, delivery_attempts,
            next_retry_at, last_delivery_error, first_seen_at, last_updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, NULL, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, NULL, NULL, ?, ?)`,
       )
       .run(
         analysis.headline,
@@ -504,30 +992,64 @@ export class SqliteNewsRepository implements NewsRepository {
         JSON.stringify(allCves),
         JSON.stringify(analysis.tags),
         JSON.stringify(mergedTokens),
+        JSON.stringify(entities),
+        simhash.hi,
+        simhash.lo,
+        b0,
+        b1,
+        b2,
+        b3,
+        sourcePublishedAt,
         dispatchState,
         nowIso,
         nowIso,
       );
 
     const incidentId = Number(result.lastInsertRowid);
-    const searchText = [
-      analysis.headline,
-      article.normalizedTitle,
-      ...mergedTokens,
-      ...allCves,
-    ].join(' ');
-
-    this.db
-      .prepare('INSERT INTO incidents_fts (incident_id, search_text) VALUES (?, ?)')
-      .run(String(incidentId), searchText);
+    this.syncIncidentIndexes(
+      incidentId,
+      allCves,
+      entities,
+      tokenizeForSimilarity(combinedTitles, '', allCves),
+      mergedTokens,
+      nowIso,
+    );
 
     this.linkArticleToIncident(incidentId, articleId, 1);
     return incidentId;
   }
 
+  private syncIncidentIndexes(
+    incidentId: number,
+    cves: readonly string[],
+    entities: readonly string[],
+    titleTokens: readonly string[],
+    bodyTokens: readonly string[],
+    firstSeenAt: string,
+  ): void {
+    const insertEntityStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO incident_entities (entity, incident_id, is_cve, first_seen_at)
+       VALUES (?, ?, ?, ?)`,
+    );
+    for (const entity of entities) {
+      insertEntityStmt.run(entity, incidentId, entity.startsWith('cve:') ? 1 : 0, firstSeenAt);
+    }
+
+    const entitiesText = sanitizeFtsIndexText([...cves, ...entities]);
+    const titleText = sanitizeFtsIndexText(titleTokens);
+    const bodyText = sanitizeFtsIndexText(bodyTokens);
+
+    this.db.prepare('DELETE FROM incidents_fts WHERE incident_id = ?').run(String(incidentId));
+    this.db
+      .prepare(
+        'INSERT INTO incidents_fts (incident_id, entities_text, title_text, body_text) VALUES (?, ?, ?, ?)',
+      )
+      .run(String(incidentId), entitiesText, titleText, bodyText);
+  }
+
   linkArticleToIncident(incidentId: number, articleId: number, similarity: number): void {
     const nowIso = new Date().toISOString();
-    this.db
+    const linkRes = this.db
       .prepare(
         `INSERT OR IGNORE INTO incident_articles (incident_id, article_id, similarity, linked_at)
          VALUES (?, ?, ?, ?)`,
@@ -537,6 +1059,114 @@ export class SqliteNewsRepository implements NewsRepository {
     this.db
       .prepare('UPDATE incidents SET last_updated_at = ? WHERE id = ?')
       .run(nowIso, incidentId);
+
+    if (linkRes.changes === 0) {
+      return;
+    }
+
+    const incident = this.db
+      .prepare(
+        `SELECT headline, summary_lines_json, cves_json, tokens_json, entities_json,
+                source_published_at, first_seen_at
+         FROM incidents
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .get(incidentId) as
+      | {
+          headline: string;
+          summary_lines_json: string;
+          cves_json: string;
+          tokens_json: string;
+          entities_json: string | null;
+          source_published_at: string | null;
+          first_seen_at: string;
+        }
+      | undefined;
+
+    const article = this.db
+      .prepare(
+        `SELECT title, body_text, published_at, extracted_cves_json, tokens_json
+         FROM raw_articles
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .get(articleId) as
+      | {
+          title: string;
+          body_text: string;
+          published_at: string;
+          extracted_cves_json: string;
+          tokens_json: string;
+        }
+      | undefined;
+
+    if (!incident || !article) {
+      return;
+    }
+
+    const existingCves = parseStringArray(incident.cves_json);
+    const articleCves = parseStringArray(article.extracted_cves_json);
+    const mergedCves = [...new Set([...existingCves, ...articleCves])];
+
+    const existingEntities = parseStringArray(incident.entities_json);
+    const newEntities = extractEntities(article.title, article.body_text.slice(0, 400), mergedCves);
+    const mergedEntities = [...new Set([...existingEntities, ...newEntities])].slice(0, 48);
+
+    const existingTokens = parseStringArray(incident.tokens_json);
+    const articleTokens = parseStringArray(article.tokens_json);
+    const mergedTokens = [...new Set([...existingTokens, ...articleTokens])].slice(0, 110);
+
+    const linkedTitles = (
+      this.db
+        .prepare(
+          `SELECT r.title
+           FROM incident_articles ia
+           JOIN raw_articles r ON r.id = ia.article_id
+           WHERE ia.incident_id = ?`,
+        )
+        .all(incidentId) as Array<{ title: string }>
+    ).map((r) => r.title);
+
+    const nextSourcePublishedAt =
+      article.published_at &&
+      !Number.isNaN(Date.parse(article.published_at)) &&
+      (!incident.source_published_at || article.published_at < incident.source_published_at)
+        ? article.published_at
+        : incident.source_published_at;
+
+    this.db
+      .prepare(
+        `UPDATE incidents
+         SET primary_cve = COALESCE(primary_cve, ?),
+             cves_json = ?,
+             tokens_json = ?,
+             entities_json = ?,
+             source_published_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        mergedCves[0] ?? null,
+        JSON.stringify(mergedCves),
+        JSON.stringify(mergedTokens),
+        JSON.stringify(mergedEntities),
+        nextSourcePublishedAt,
+        incidentId,
+      );
+
+    const titleTokens = tokenizeForSimilarity(
+      [incident.headline, ...linkedTitles].join(' '),
+      '',
+      mergedCves,
+    );
+    this.syncIncidentIndexes(
+      incidentId,
+      mergedCves,
+      mergedEntities,
+      titleTokens,
+      mergedTokens,
+      incident.first_seen_at,
+    );
   }
 
   updateIncidentAfterDispatch(
@@ -547,6 +1177,14 @@ export class SqliteNewsRepository implements NewsRepository {
     verification?: VerificationStatus,
   ): void {
     const nowIso = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT verification FROM incidents WHERE id = ? LIMIT 1')
+      .get(incidentId) as { verification: string } | undefined;
+
+    const effectiveVerification = existing
+      ? pickHigherVerification(existing.verification as VerificationStatus, verification)
+      : (verification ?? null);
+
     if (dispatchState === 'sent') {
       this.db
         .prepare(
@@ -564,7 +1202,7 @@ export class SqliteNewsRepository implements NewsRepository {
           dispatchState,
           telegramMessageId,
           severity ?? null,
-          verification ?? null,
+          effectiveVerification,
           nowIso,
           incidentId,
         );
@@ -585,7 +1223,7 @@ export class SqliteNewsRepository implements NewsRepository {
         dispatchState,
         telegramMessageId,
         severity ?? null,
-        verification ?? null,
+        effectiveVerification,
         nowIso,
         incidentId,
       );
@@ -631,28 +1269,22 @@ export class SqliteNewsRepository implements NewsRepository {
     const rows = includeNotDue
       ? (this.db
           .prepare(
-            `SELECT id, headline, summary_lines_json, region, category, severity,
-                    verification, primary_cve, cves_json, tags_json, tokens_json,
-                    telegram_message_id, dispatch_state, delivery_attempts,
-                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+            `SELECT ${INCIDENT_SELECT_COLUMNS}
              FROM incidents
              WHERE dispatch_state IN ('queued', 'failed')
                AND telegram_message_id IS NULL
-               AND first_seen_at >= ?
+               AND COALESCE(source_published_at, first_seen_at) >= ?
              ORDER BY first_seen_at ASC, id ASC
              LIMIT ?`,
           )
           .all(cutoff, safeLimit) as unknown as IncidentRow[])
       : (this.db
           .prepare(
-            `SELECT id, headline, summary_lines_json, region, category, severity,
-                    verification, primary_cve, cves_json, tags_json, tokens_json,
-                    telegram_message_id, dispatch_state, delivery_attempts,
-                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+            `SELECT ${INCIDENT_SELECT_COLUMNS}
              FROM incidents
              WHERE dispatch_state IN ('queued', 'failed')
                AND telegram_message_id IS NULL
-               AND first_seen_at >= ?
+               AND COALESCE(source_published_at, first_seen_at) >= ?
                AND delivery_attempts < ?
                AND (next_retry_at IS NULL OR next_retry_at <= ?)
              ORDER BY first_seen_at ASC, id ASC
@@ -821,10 +1453,7 @@ export class SqliteNewsRepository implements NewsRepository {
   getIncidentById(incidentId: number): StoredIncident | null {
     const row = this.db
       .prepare(
-        `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, cves_json, tags_json, tokens_json,
-                telegram_message_id, dispatch_state, delivery_attempts,
-                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+        `SELECT ${INCIDENT_SELECT_COLUMNS}
          FROM incidents
          WHERE id = ?
          LIMIT 1`,
@@ -839,16 +1468,22 @@ export class SqliteNewsRepository implements NewsRepository {
     const cutoff = new Date(Date.now() - withinHours * 3600 * 1000).toISOString();
     const rows = this.db
       .prepare(
-        `SELECT id, headline, primary_cve, first_seen_at
+        `SELECT id, headline, summary_lines_json, primary_cve, entities_json,
+                dispatch_state, first_seen_at
          FROM incidents
-         WHERE first_seen_at >= ?
-         ORDER BY last_updated_at DESC
+         WHERE last_updated_at >= ?
+         ORDER BY
+           CASE WHEN dispatch_state IN ('sent', 'queued', 'failed') THEN 0 ELSE 1 END ASC,
+           last_updated_at DESC
          LIMIT ?`,
       )
       .all(cutoff, safeLimit) as Array<{
       id: number;
       headline: string;
+      summary_lines_json: string;
       primary_cve: string | null;
+      entities_json: string | null;
+      dispatch_state: string;
       first_seen_at: string;
     }>;
 
@@ -857,6 +1492,10 @@ export class SqliteNewsRepository implements NewsRepository {
       headline: row.headline,
       primaryCve: row.primary_cve,
       firstSeenAt: row.first_seen_at,
+      summary: parseStringArray(row.summary_lines_json)[0]?.slice(0, 140),
+      dispatchState: row.dispatch_state as DispatchState,
+      entities: parseStringArray(row.entities_json).slice(0, 6),
+      matchReason: 'recent',
     }));
   }
 
@@ -865,10 +1504,7 @@ export class SqliteNewsRepository implements NewsRepository {
     const rows = dispatchState
       ? (this.db
           .prepare(
-            `SELECT id, headline, summary_lines_json, region, category, severity,
-                    verification, primary_cve, cves_json, tags_json, tokens_json,
-                    telegram_message_id, dispatch_state, delivery_attempts,
-                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+            `SELECT ${INCIDENT_SELECT_COLUMNS}
              FROM incidents
              WHERE dispatch_state = ?
              ORDER BY last_updated_at DESC, id DESC
@@ -877,10 +1513,7 @@ export class SqliteNewsRepository implements NewsRepository {
           .all(dispatchState, safeLimit) as unknown as IncidentRow[])
       : (this.db
           .prepare(
-            `SELECT id, headline, summary_lines_json, region, category, severity,
-                    verification, primary_cve, cves_json, tags_json, tokens_json,
-                    telegram_message_id, dispatch_state, delivery_attempts,
-                    next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+            `SELECT ${INCIDENT_SELECT_COLUMNS}
              FROM incidents
              ORDER BY last_updated_at DESC, id DESC
              LIMIT ?`,
@@ -892,23 +1525,18 @@ export class SqliteNewsRepository implements NewsRepository {
 
   searchIncidents(query: string, limit: number): StoredIncident[] {
     const safeLimit = Math.max(1, Math.min(limit, 20));
-    const tokens = query
-      .trim()
-      .split(/\s+/)
-      .filter((t) => t.length >= 2);
-    const matchQuery = buildFtsMatchQuery(tokens);
+    const cves = extractCves(query);
+    const tokens = tokenizeForSimilarity(query, '', cves);
+    const matchQuery = buildFtsMatchQuery([...cves, ...tokens]);
 
     if (matchQuery) {
       const ftsRows = this.db
         .prepare(
-          `SELECT i.id, i.headline, i.summary_lines_json, i.region, i.category, i.severity,
-                  i.verification, i.primary_cve, i.cves_json, i.tags_json, i.tokens_json,
-                  i.telegram_message_id, i.dispatch_state, i.delivery_attempts,
-                  i.next_retry_at, i.last_delivery_error, i.first_seen_at, i.last_updated_at
+          `SELECT ${INCIDENT_JOIN_COLUMNS}
            FROM incidents_fts f
            JOIN incidents i ON i.id = CAST(f.incident_id AS INTEGER)
            WHERE incidents_fts MATCH ?
-           ORDER BY i.last_updated_at DESC
+           ORDER BY bm25(incidents_fts, 0.0, 10.0, 5.0, 2.0) ASC, i.last_updated_at DESC
            LIMIT ?`,
         )
         .all(matchQuery, safeLimit) as unknown as IncidentRow[];
@@ -921,10 +1549,7 @@ export class SqliteNewsRepository implements NewsRepository {
     const pattern = `%${query.trim()}%`;
     const fallbackRows = this.db
       .prepare(
-        `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, cves_json, tags_json, tokens_json,
-                telegram_message_id, dispatch_state, delivery_attempts,
-                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+        `SELECT ${INCIDENT_SELECT_COLUMNS}
          FROM incidents
          WHERE headline LIKE ? OR summary_lines_json LIKE ? OR cves_json LIKE ?
          ORDER BY last_updated_at DESC
@@ -938,10 +1563,7 @@ export class SqliteNewsRepository implements NewsRepository {
   getIncidentDetail(incidentId: number): IncidentDetailRecord | null {
     const row = this.db
       .prepare(
-        `SELECT id, headline, summary_lines_json, region, category, severity,
-                verification, primary_cve, cves_json, tags_json, tokens_json,
-                telegram_message_id, dispatch_state, delivery_attempts,
-                next_retry_at, last_delivery_error, first_seen_at, last_updated_at
+        `SELECT ${INCIDENT_SELECT_COLUMNS}
          FROM incidents
          WHERE id = ?
          LIMIT 1`,
@@ -1117,6 +1739,10 @@ export class SqliteNewsRepository implements NewsRepository {
       cves: parseStringArray(row.cves_json),
       tags: parseStringArray(row.tags_json),
       tokens: parseStringArray(row.tokens_json),
+      entities: parseStringArray(row.entities_json),
+      simhashHi: row.simhash_hi,
+      simhashLo: row.simhash_lo,
+      sourcePublishedAt: row.source_published_at ?? row.first_seen_at,
       telegramMessageId: row.telegram_message_id,
       dispatchState: row.dispatch_state as DispatchState,
       deliveryAttempts: row.delivery_attempts ?? 0,

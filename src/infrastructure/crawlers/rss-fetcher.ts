@@ -1,5 +1,9 @@
 import { XMLParser } from 'fast-xml-parser';
-import { parseKoreanOrIsoDate } from '../../domain/dates.js';
+import {
+  type DateTimezone,
+  extractDateFromUrl,
+  parseKoreanOrIsoDate,
+} from '../../domain/dates.js';
 import type { RawFeedItem, SourceConfig, SourceSyncState } from '../../domain/entities.js';
 import type { FetchResult, SourceFetcher } from '../../domain/ports.js';
 import { safeFetchText } from '../http/safe-fetch.js';
@@ -42,6 +46,10 @@ function extractText(field: unknown): string {
 }
 
 function extractLink(entry: Record<string, unknown>, baseUrl: string): string {
+  const origLink = extractText(entry['feedburner:origLink']);
+  if (origLink) {
+    return new URL(origLink, baseUrl).toString();
+  }
   const link = entry.link;
   if (typeof link === 'string' && link.trim()) {
     return new URL(link.trim(), baseUrl).toString();
@@ -66,12 +74,15 @@ function extractLink(entry: Record<string, unknown>, baseUrl: string): string {
   return '';
 }
 
-function toIsoDate(raw: unknown): string {
+function toIsoDate(raw: unknown, url: string, defaultTz: DateTimezone): string {
   const text = extractText(raw);
-  if (!text) {
-    return new Date().toISOString();
+  if (text) {
+    const parsed = parseKoreanOrIsoDate(text, Date.now(), defaultTz);
+    if (parsed) {
+      return parsed;
+    }
   }
-  return parseKoreanOrIsoDate(text) ?? new Date().toISOString();
+  return extractDateFromUrl(url, Date.now(), defaultTz) ?? '';
 }
 
 export class RssSourceFetcher implements SourceFetcher {
@@ -127,8 +138,11 @@ export class RssSourceFetcher implements SourceFetcher {
         extractText(entry.summary) ||
         extractText(entry.content);
 
+      const defaultTz: DateTimezone = source.region === 'GLOBAL' ? 'UTC' : 'KST';
       const publishedAt = toIsoDate(
         entry.pubDate ?? entry.published ?? entry.updated ?? entry['dc:date'],
+        url,
+        defaultTz,
       );
 
       const entryPublisher = stripHtml(extractText(entry.source));

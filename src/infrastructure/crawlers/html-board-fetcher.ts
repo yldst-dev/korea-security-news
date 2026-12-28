@@ -1,5 +1,5 @@
 import { load } from 'cheerio';
-import { extractDateFromText } from '../../domain/dates.js';
+import { extractDateFromText, extractDateFromUrl } from '../../domain/dates.js';
 import type { RawFeedItem, SourceConfig, SourceSyncState } from '../../domain/entities.js';
 import type { FetchResult, SourceFetcher } from '../../domain/ports.js';
 import { safeFetchText } from '../http/safe-fetch.js';
@@ -14,9 +14,9 @@ export class HtmlBoardSourceFetcher implements SourceFetcher {
   async fetch(source: SourceConfig, _state: SourceSyncState | null): Promise<FetchResult> {
     const res = await safeFetchText(source.url);
     const $ = load(res.text);
-    const nowIso = new Date().toISOString();
     const seen = new Set<string>();
     const items: RawFeedItem[] = [];
+    const defaultTz = source.region === 'GLOBAL' ? 'UTC' : 'KST';
 
     const addItem = (
       rawHref: string | undefined,
@@ -49,7 +49,7 @@ export class HtmlBoardSourceFetcher implements SourceFetcher {
         url: fullUrl,
         title,
         snippet: snippet.replace(/\s+/g, ' ').trim(),
-        publishedAt: publishedAt ?? nowIso,
+        publishedAt: publishedAt ?? extractDateFromUrl(fullUrl, Date.now(), defaultTz) ?? '',
       });
     };
 
@@ -95,7 +95,9 @@ export class HtmlBoardSourceFetcher implements SourceFetcher {
         const href = $(el).attr('href');
         const text = $(el).text().trim();
         if (href && text.length >= 12) {
-          addItem(href, text, null);
+          const parentText = $(el).closest('tr, li, article, div').text();
+          const inferredDate = extractDateFromText(parentText, Date.now(), defaultTz);
+          addItem(href, text, inferredDate);
         }
       });
     }

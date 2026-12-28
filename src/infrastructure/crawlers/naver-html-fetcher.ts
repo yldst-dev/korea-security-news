@@ -1,4 +1,5 @@
 import { load } from 'cheerio';
+import { extractDateFromText } from '../../domain/dates.js';
 import type { RawFeedItem, SourceConfig, SourceSyncState } from '../../domain/entities.js';
 import type { FetchResult, SourceFetcher } from '../../domain/ports.js';
 import { safeFetchText } from '../http/safe-fetch.js';
@@ -37,7 +38,6 @@ export class NaverHtmlSourceFetcher implements SourceFetcher {
 
       const res = await safeFetchText(searchUrl.toString());
       const $ = load(res.text);
-      const nowIso = new Date().toISOString();
 
       let addedForQuery = 0;
 
@@ -73,6 +73,11 @@ export class NaverHtmlSourceFetcher implements SourceFetcher {
           .replace(/\s+/g, ' ')
           .trim();
 
+        const infoText = container
+          .find('span.info, div.info_group, span.sds-comps-text-type-body2')
+          .text();
+        const cardDate = extractDateFromText(infoText) ?? '';
+
         seenUrls.add(articleUrl);
         items.push({
           sourceId: source.id,
@@ -82,7 +87,7 @@ export class NaverHtmlSourceFetcher implements SourceFetcher {
           url: articleUrl,
           title,
           snippet: snippet || query.replaceAll('"', ''),
-          publishedAt: nowIso,
+          publishedAt: cardDate,
         });
         addedForQuery += 1;
         return;
@@ -106,7 +111,7 @@ export class NaverHtmlSourceFetcher implements SourceFetcher {
             url: link,
             title: `네이버 보안 뉴스 (${query.replaceAll('"', '')})`,
             snippet: query.replaceAll('"', ''),
-            publishedAt: nowIso,
+            publishedAt: '',
           });
           addedForQuery += 1;
         }

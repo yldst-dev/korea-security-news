@@ -23,19 +23,33 @@ const SYSTEM_INSTRUCTIONS = [
   '판별 기준:',
   '1) 해킹, 개인정보 유출, 랜섬웨어, 침해사고, 주요 보안 취약점(CVE/제로데이), APT, 악성코드, 공급망 공격, 보안 규제 및 과징금 처분만 isSecurityIncident=true로 분류하세요.',
   '2) 단순 제품 홍보, 행사, MOU, 채용, 주가 기사는 isSecurityIncident=false, region="DROP"으로 분류하세요.',
-  '3) 중복 사건 판별(중요): 입력에 함께 제공된 "최근 등록 사건 목록" 중 언어(영문/한글)나 수치 표현(예: 38만여 명 vs 약 39만 명)만 다를 뿐 같은 침해사고·같은 기업 유출·같은 CVE를 다루는 사건이 이미 있으면 duplicateOfIncidentId에 해당 번호(정수)를 반드시 지정하세요. 새 사건이면 null을 넣으세요. duplicateOfIncidentId가 null이 아니면 토큰 절약을 위해 summary는 한 문장으로 짧게 작성하세요.',
-  '4) region 기준: 국내 사건은 "KR", 해외 사건 중 한국 기업·기관·이용자·북한 위협그룹(Lazarus/Kimsuky/Andariel 등)과 관련 있으면 "GLOBAL_KR_RELATED", 한국과 직접 관련은 없으나 파급력이 큰 대형 제로데이·대규모 유출·주요 인프라 공격은 "GLOBAL_HIGH_IMPACT", 그 외 영향이 작은 해외 단신은 "DROP"으로 지정하세요.',
-  '5) verification 기준: 정부기관(KISA, PIPC, CISA, 벤더 공식 공지)은 "official", 언론 보도는 "press", 다크웹 유출 사이트 일방 주장은 "unverified"로 지정하세요.',
-  '6) headline은 45자 이내의 자연스러운 한국어 핵심 제목으로 작성하고 과장이나 추측을 넣지 마세요.',
-  '7) summary는 번호(1., 2., 3.)나 불릿 기호 없이 자연스럽게 이어지는 하나의 짧은 문단(모바일 기준 약 3줄 분량, 2~3문장)으로 작성하세요. 사건 핵심, 영향 범위, 확인된 대응을 자연스럽게 녹여 쓰되, 원문에 없는 내용이나 "기사에 제시되지 않았다" 같은 군더더기 문장은 절대 쓰지 마세요.',
+  '3) 장기 중복 및 뒷북 기사 판별(매우 중요): 입력에 함께 제공된 "기존 등록 사건 후보 목록"은 최근 사건뿐 아니라 과거 수개월~1년 전 유사 사건과 동일 CVE·기업 사건까지 검색해 추린 목록입니다. 언어(영문/한글)나 수치 표현(예: 38만여 명 vs 약 39만 명), 제목 표현만 다를 뿐 같은 침해사고·같은 기업 유출·같은 취약점 사건이 목록에 이미 있으면 duplicateOfIncidentId에 해당 번호(정수)를 반드시 지정하세요. 새 사건이면 null을 넣으세요.',
+  '4) 뒷북/회고 기사 판별(isStaleRehash): 목록에 없더라도 이미 한참 전에 종결·보도된 과거 사건을 단순 회고·재조명·정리·번역 재보도하는 기사(기획/칼럼/총정리/단순 뒷북 기사)이며 새로운 공식 권고(KISA/벤더), 새로운 과징금·제재 처분, 신규 CISA KEV 등재·신규 실제 악용(PoC 포함), 신규 패치 배포, 신규 국내 피해 기업 확인 같은 운영상 새 변화가 전혀 없다면 isStaleRehash=true로 지정하세요. 반대로 과거 침해에 대해 오늘 내려진 개인정보보호위원회 과징금, 오늘 신규 추가된 CISA KEV, 기존 CVE로 오늘 새로 피해가 확인된 국내 기업 사고는 유효한 최신 뉴스이므로 isStaleRehash=false입니다.',
+  '5) 후속 업데이트 구분(updateType): duplicateOfIncidentId가 null이 아니면 단순 재보도·요약은 updateType="none", 공식 권고 승격은 "official_advisory", 규제·과징금 처분은 "regulatory_action", 실제 악용·PoC·KEV 확인은 "exploitation_confirmed", 긴급 패치 배포는 "patch_released", 피해 규모 대폭 확대·추정에서 확정은 "impact_escalation"으로 지정하고, 새 사실이 있을 때만 newFactSummary에 한 문장으로 적으세요. duplicateOfIncidentId가 null이 아니고 updateType="none"이면 토큰 절약을 위해 summary는 한 문장으로 짧게 작성하세요.',
+  '6) region 기준: 국내 사건은 "KR", 해외 사건 중 한국 기업·기관·이용자·북한 위협그룹(Lazarus/Kimsuky/Andariel 등)과 관련 있으면 "GLOBAL_KR_RELATED", 한국과 직접 관련은 없으나 파급력이 큰 대형 제로데이·대규모 유출·주요 인프라 공격은 "GLOBAL_HIGH_IMPACT", 그 외 영향이 작은 해외 단신은 "DROP"으로 지정하세요.',
+  '7) verification 기준: 정부기관(KISA, PIPC, CISA, 벤더 공식 공지)은 "official", 언론 보도는 "press", 다크웹 유출 사이트 일방 주장은 "unverified"로 지정하세요.',
+  '8) headline은 45자 이내의 자연스러운 한국어 핵심 제목으로 작성하고 과장이나 추측을 넣지 마세요.',
+  '9) summary는 번호(1., 2., 3.)나 불릿 기호 없이 자연스럽게 이어지는 하나의 짧은 문단(모바일 기준 약 3줄 분량, 2~3문장)으로 작성하세요. 사건 핵심, 영향 범위, 확인된 대응을 자연스럽게 녹여 쓰되, 원문에 없는 내용이나 "기사에 제시되지 않았다" 같은 군더더기 문장은 절대 쓰지 마세요.',
   '출력 JSON 스키마:',
-  '{"isSecurityIncident":boolean,"duplicateOfIncidentId":number|null,"region":"KR"|"GLOBAL_KR_RELATED"|"GLOBAL_HIGH_IMPACT"|"DROP","category":"유출/침해"|"랜섬웨어"|"취약점/제로데이"|"APT/국가배후"|"악성코드/피싱"|"정책/제재","severity":1~10 정수,"verification":"official"|"press"|"unverified","headline":"string","summary":"string","cves":["CVE-..."],"tags":["태그1","태그2"]}',
+  '{"isSecurityIncident":boolean,"duplicateOfIncidentId":number|null,"isStaleRehash":boolean,"updateType":"none"|"official_advisory"|"regulatory_action"|"exploitation_confirmed"|"patch_released"|"impact_escalation","newFactSummary":string|null,"region":"KR"|"GLOBAL_KR_RELATED"|"GLOBAL_HIGH_IMPACT"|"DROP","category":"유출/침해"|"랜섬웨어"|"취약점/제로데이"|"APT/국가배후"|"악성코드/피싱"|"정책/제재","severity":1~10 정수,"verification":"official"|"press"|"unverified","headline":"string","summary":"string","cves":["CVE-..."],"tags":["태그1","태그2"]}',
 ].join('\n');
 
 const securityAnalysisSchema = z
   .object({
     isSecurityIncident: z.boolean(),
     duplicateOfIncidentId: z.number().int().positive().nullable().optional().default(null),
+    isStaleRehash: z.boolean().optional().default(false),
+    updateType: z
+      .enum([
+        'none',
+        'official_advisory',
+        'regulatory_action',
+        'exploitation_confirmed',
+        'patch_released',
+        'impact_escalation',
+      ])
+      .optional(),
+    newFactSummary: z.string().max(240).nullable().optional().default(null),
     region: z.enum(['KR', 'GLOBAL_KR_RELATED', 'GLOBAL_HIGH_IMPACT', 'DROP']),
     category: z.enum([
       '유출/침해',
@@ -298,10 +312,13 @@ function buildUserPrompt(
   ];
 
   if (recentIncidents.length > 0) {
-    lines.push('최근 72시간 내 등록된 사건 목록 (중복이면 duplicateOfIncidentId 지정):');
+    lines.push('기존 등록 사건 후보 목록 (최근+과거 유사/동일 CVE·엔티티 검색 결과, 중복이면 duplicateOfIncidentId 지정):');
     for (const item of recentIncidents) {
       const cveSuffix = item.primaryCve ? ` [${item.primaryCve}]` : '';
-      lines.push(`#${item.id} | ${item.headline}${cveSuffix}`);
+      const dateTag = item.firstSeenAt ? item.firstSeenAt.slice(0, 10) : '';
+      const reasonTag = item.matchReason ? ` (${item.matchReason})` : '';
+      const summarySuffix = item.summary ? ` — ${item.summary.slice(0, 110)}` : '';
+      lines.push(`#${item.id} | ${item.headline}${cveSuffix} | ${dateTag}${reasonTag}${summarySuffix}`);
     }
   }
 
@@ -473,6 +490,9 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
         return {
           isSecurityIncident: parsed.isSecurityIncident,
           duplicateOfIncidentId: duplicateId,
+          isStaleRehash: parsed.isStaleRehash,
+          ...(parsed.updateType !== undefined ? { updateType: parsed.updateType } : {}),
+          newFactSummary: parsed.newFactSummary ?? null,
           region: parsed.region,
           category: parsed.category,
           severity: parsed.severity,

@@ -13,6 +13,19 @@ test('canonicalizeUrl removes tracking query parameters, hash, and trailing slas
     'https://www.boannews.com/news/articleView.html/?b=2&utm_source=rss&idxno=148110&fbclid=xyz#top',
   );
   assert.equal(actual, 'https://www.boannews.com/news/articleView.html?b=2&idxno=148110');
+
+  assert.equal(
+    canonicalizeUrl('http://m.boannews.com/news/articleView.html?idxno=148110&kind=1&mc_cid=abc'),
+    'https://www.boannews.com/news/articleView.html?idxno=148110',
+  );
+  assert.equal(
+    canonicalizeUrl('https://news.naver.com/main/read.naver?mode=LSD&sid1=105&oid=009&aid=0005780039'),
+    'https://n.news.naver.com/mnews/article/009/0005780039',
+  );
+  assert.notEqual(
+    canonicalizeUrl('https://www.boho.or.kr/kr/bbs/view.do?bbsId=B0000133&nttId=10&menuNo=205020'),
+    canonicalizeUrl('https://www.boho.or.kr/kr/bbs/view.do?bbsId=B0000134&nttId=10&menuNo=205020'),
+  );
 });
 
 test('normalizeTitle strips press prefixes and publisher suffixes', () => {

@@ -65,9 +65,20 @@ export type IncidentCategory =
 
 export type VerificationStatus = 'official' | 'press' | 'unverified';
 
+export type IncidentUpdateType =
+  | 'none'
+  | 'official_advisory'
+  | 'regulatory_action'
+  | 'exploitation_confirmed'
+  | 'patch_released'
+  | 'impact_escalation';
+
 export interface SecurityAnalysis {
   readonly isSecurityIncident: boolean;
   readonly duplicateOfIncidentId: number | null;
+  readonly isStaleRehash?: boolean;
+  readonly updateType?: IncidentUpdateType;
+  readonly newFactSummary?: string | null;
   readonly region: IncidentRegion;
   readonly category: IncidentCategory;
   readonly severity: number;
@@ -83,6 +94,10 @@ export interface RecentIncidentDigest {
   readonly headline: string;
   readonly primaryCve: string | null;
   readonly firstSeenAt: string;
+  readonly summary?: string | undefined;
+  readonly dispatchState?: DispatchState | undefined;
+  readonly matchReason?: 'recent' | 'entity' | 'fts' | 'simhash' | undefined;
+  readonly entities?: readonly string[] | undefined;
 }
 
 export interface AnalyzeArticleContext {
@@ -116,6 +131,10 @@ export interface StoredIncident {
   readonly cves: readonly string[];
   readonly tags: readonly string[];
   readonly tokens: readonly string[];
+  readonly entities?: readonly string[];
+  readonly simhashHi?: number | null;
+  readonly simhashLo?: number | null;
+  readonly sourcePublishedAt?: string;
   readonly telegramMessageId: number | null;
   readonly dispatchState: DispatchState;
   readonly deliveryAttempts: number;

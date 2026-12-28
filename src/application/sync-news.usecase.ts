@@ -1,4 +1,4 @@
-import { isWithinFreshnessWindow } from '../domain/dates.js';
+import { extractDateFromUrl, isWithinFreshnessWindow } from '../domain/dates.js';
 import type {
   ChannelHealthResult,
   ExtractedArticle,
@@ -29,9 +29,12 @@ import type {
   SourceFetcher,
 } from '../domain/ports.js';
 import {
+  buildDedupCandidateShortlist,
   decideInitialDispatch,
   findMatchingIncident,
   findMatchingIncidentAfterAnalysis,
+  findSentDuplicateForQueuedIncident,
+  hasEscalationSignal,
   shouldSendFollowUp,
 } from './dedup-policy.js';
 
@@ -519,9 +522,30 @@ export class SyncNewsUseCase {
             continue;
           }
 
-          if (!isWithinFreshnessWindow(item.publishedAt, this.options.maxArticleAgeHours)) {
-            staleSkipped += 1;
-            continue;
+          const hasItemDate = Boolean(item.publishedAt && item.publishedAt.trim());
+          if (hasItemDate) {
+            if (!isWithinFreshnessWindow(item.publishedAt, this.options.maxArticleAgeHours)) {
+              staleSkipped += 1;
+              continue;
+            }
+          } else if (!source.fetchBody) {
+            const urlFallbackDate = extractDateFromUrl(
+              preCanonical,
+              Date.now(),
+              source.region === 'GLOBAL' ? 'UTC' : 'KST',
+            );
+            if (!urlFallbackDate) {
+              this.logger.warn('Skipping feed item with missing publication date', {
+                sourceId: source.id,
+                url: preCanonical,
+              });
+              staleSkipped += 1;
+              continue;
+            }
+            if (!isWithinFreshnessWindow(urlFallbackDate, this.options.maxArticleAgeHours)) {
+              staleSkipped += 1;
+              continue;
+            }
           }
 
           if (
@@ -565,7 +589,15 @@ export class SyncNewsUseCase {
             continue;
           }
 
-          const finalPublishedAt = extractedData.publishedAt ?? item.publishedAt;
+          const finalPublishedAt = extractedData.publishedAt || item.publishedAt;
+          const effectivePublishedAt =
+            finalPublishedAt ||
+            extractDateFromUrl(
+              extractedData.canonicalUrl,
+              Date.now(),
+              source.region === 'GLOBAL' ? 'UTC' : 'KST',
+            ) ||
+            '';
           const finalBody = extractedData.body.trim() || item.snippet.trim();
           const finalTitle = extractedData.title.trim() || item.title.trim();
           if (!finalTitle) {
@@ -587,12 +619,18 @@ export class SyncNewsUseCase {
             normalizedTitle,
             body: finalBody.slice(0, 12000),
             contentHash,
-            publishedAt: finalPublishedAt,
+            publishedAt: effectivePublishedAt,
             extractedCves,
             tokens,
           };
 
-          if (!isWithinFreshnessWindow(finalPublishedAt, this.options.maxArticleAgeHours)) {
+          if (!isWithinFreshnessWindow(effectivePublishedAt, this.options.maxArticleAgeHours)) {
+            if (!effectivePublishedAt) {
+              this.logger.warn('Dropping article with unknown publication date', {
+                sourceId: source.id,
+                url: extractedData.canonicalUrl,
+              });
+            }
             this.repository.insertArticle(article, 'dropped');
             staleSkipped += 1;
             continue;
@@ -609,14 +647,17 @@ export class SyncNewsUseCase {
             continue;
           }
 
-          if (this.repository.hasContentHash(contentHash, 72)) {
+          if (this.repository.hasContentHash(contentHash)) {
             this.repository.insertArticle(article, 'duplicate');
             duplicatesSkipped += 1;
             continue;
           }
 
           const preMatch = findMatchingIncident(this.repository, article);
-          if (preMatch && article.sourceTier !== 'official') {
+          const allowPreAutoSkip =
+            article.sourceTier !== 'official' &&
+            !(preMatch && preMatch.incident.telegramMessageId !== null && hasEscalationSignal(article));
+          if (preMatch && allowPreAutoSkip) {
             const dupId = this.repository.insertArticle(article, 'duplicate');
             this.repository.linkArticleToIncident(
               preMatch.incident.id,
@@ -693,6 +734,8 @@ export class SyncNewsUseCase {
       deliveriesFailed += drained.failed;
     }
 
+    staleSkipped += this.repository.expireStalePendingArticles(this.options.maxArticleAgeHours);
+
     const pending = this.repository.getPendingArticles(
       this.options.maxAnalyzePerTick,
       explicitSourceIds,
@@ -721,8 +764,21 @@ export class SyncNewsUseCase {
 
         for (const record of pending) {
           try {
+            if (!isWithinFreshnessWindow(record.article.publishedAt, this.options.maxArticleAgeHours)) {
+              this.repository.updateArticleStatus(record.id, 'dropped');
+              staleSkipped += 1;
+              continue;
+            }
+
             const existingBeforeLlm = findMatchingIncident(this.repository, record.article);
-            if (existingBeforeLlm && record.article.sourceTier !== 'official') {
+            const allowBeforeLlmAutoSkip =
+              record.article.sourceTier !== 'official' &&
+              !(
+                existingBeforeLlm &&
+                existingBeforeLlm.incident.telegramMessageId !== null &&
+                hasEscalationSignal(record.article)
+              );
+            if (existingBeforeLlm && allowBeforeLlmAutoSkip) {
               this.repository.linkArticleToIncident(
                 existingBeforeLlm.incident.id,
                 record.id,
@@ -734,7 +790,7 @@ export class SyncNewsUseCase {
             }
 
             const personalization = this.memoryStore?.read('USER');
-            const recentIncidents = this.repository.listRecentIncidentDigests(72, 25);
+            const recentIncidents = buildDedupCandidateShortlist(this.repository, record.article);
             const analysis = await this.llmAnalyzer.analyze(record.article, {
               personalization,
               recentIncidents,
@@ -743,6 +799,23 @@ export class SyncNewsUseCase {
             onProgress?.(
               `LLM 분석 진행 중 (${articlesAnalyzed}/${pending.length}건 완료 · 발송 ${messagesSent}건)...`,
             );
+
+            if (analysis.isStaleRehash) {
+              if (analysis.duplicateOfIncidentId !== null) {
+                const matchedStale = this.repository.getIncidentById(
+                  analysis.duplicateOfIncidentId,
+                );
+                if (matchedStale) {
+                  this.repository.linkArticleToIncident(matchedStale.id, record.id, 0.98);
+                  this.repository.updateArticleStatus(record.id, 'duplicate');
+                  duplicatesSkipped += 1;
+                  continue;
+                }
+              }
+              this.repository.updateArticleStatus(record.id, 'dropped');
+              staleSkipped += 1;
+              continue;
+            }
 
             const dispatchDecision = decideInitialDispatch(analysis, {
               minSeverityKr: this.options.minSeverityKr,
@@ -774,7 +847,8 @@ export class SyncNewsUseCase {
                     : matched.incident.verification;
                 const nextState =
                   dispatchDecision === 'sent' &&
-                  matched.incident.dispatchState === 'low_severity'
+                  (matched.incident.dispatchState === 'low_severity' ||
+                    matched.incident.dispatchState === 'held_unverified')
                     ? 'queued'
                     : matched.incident.dispatchState;
 
@@ -1004,6 +1078,16 @@ export class SyncNewsUseCase {
       }
       if (this.repository.countSentLastHour() >= this.options.maxMessagesPerHour) {
         break;
+      }
+
+      const alreadySentDuplicate = findSentDuplicateForQueuedIncident(this.repository, incident);
+      if (alreadySentDuplicate) {
+        this.repository.updateIncidentAfterDispatch(incident.id, 'low_severity', null);
+        this.logger.info('Suppressed queued incident duplicate of already sent alert', {
+          incidentId: incident.id,
+          duplicateOf: alreadySentDuplicate.id,
+        });
+        continue;
       }
 
       const payload = this.buildPayloadFromStoredIncident(incident);

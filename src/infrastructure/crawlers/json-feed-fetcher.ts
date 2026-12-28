@@ -101,7 +101,7 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
           if (!v.cveID || !v.dateAdded) {
             return false;
           }
-          const iso = parseKoreanOrIsoDate(v.dateAdded);
+          const iso = parseKoreanOrIsoDate(v.dateAdded, Date.now(), 'UTC');
           return iso !== null && isWithinFreshnessWindow(iso, this.maxArticleAgeHours);
         })
         .slice(0, 15);
@@ -130,8 +130,8 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
           title,
           snippet: parts.join('\n'),
           publishedAt:
-            (entry.dateAdded ? parseKoreanOrIsoDate(entry.dateAdded) : null) ??
-            new Date().toISOString(),
+            (entry.dateAdded ? parseKoreanOrIsoDate(entry.dateAdded, Date.now(), 'UTC') : null) ??
+            '',
         });
       }
 
@@ -156,8 +156,8 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
       const victim = (entry.victim ?? entry.post_title ?? '').trim();
       const group = (entry.group ?? entry.group_name ?? 'unknown').trim();
       const discoveredRaw = entry.discovered ?? entry.published ?? '';
-      const iso = discoveredRaw ? parseKoreanOrIsoDate(discoveredRaw) : null;
-      if (!victim || (iso && !isWithinFreshnessWindow(iso, this.maxArticleAgeHours))) {
+      const iso = discoveredRaw ? parseKoreanOrIsoDate(discoveredRaw, Date.now(), 'UTC') : null;
+      if (!victim || !iso || !isWithinFreshnessWindow(iso, this.maxArticleAgeHours)) {
         continue;
       }
 
@@ -181,7 +181,7 @@ export class JsonFeedSourceFetcher implements SourceFetcher {
         url: keyUrl,
         title: `[다크웹 주장] ${group} 랜섬웨어, 한국 ${victim} 공격 주장`,
         snippet,
-        publishedAt: iso ?? new Date().toISOString(),
+        publishedAt: iso,
       });
     }
 
