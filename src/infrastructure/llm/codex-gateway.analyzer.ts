@@ -7,9 +7,15 @@ import type {
 } from '../../domain/agent-types.js';
 import type {
   AnalyzeArticleContext,
+  CodexQuotaSnapshot,
+  CodexRateLimitWindow,
   ExtractedArticle,
+  GatewayUsageLogInput,
+  GatewayUsageProbeResult,
+  GatewayUsagePurpose,
   RecentIncidentDigest,
   SecurityAnalysis,
+  TokenUsage,
 } from '../../domain/entities.js';
 import { GatewayAuthError, GatewayTemporaryError } from '../../domain/errors.js';
 import type { AgentLlmClient, LlmAnalyzer } from '../../domain/ports.js';
@@ -78,16 +84,137 @@ export interface CodexGatewayOptions {
   readonly reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
   readonly requestTimeoutMs?: number;
   readonly fetchFn?: typeof fetch;
+  readonly onUsage?: (entry: GatewayUsageLogInput) => void;
+  readonly onQuotaSnapshot?: (snapshot: CodexQuotaSnapshot) => void;
+}
+
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function parseTokenUsage(raw: unknown): TokenUsage | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const inputTokens = toFiniteNumber(obj.input_tokens) ?? 0;
+  const outputTokens = toFiniteNumber(obj.output_tokens) ?? 0;
+  const totalTokens = toFiniteNumber(obj.total_tokens) ?? inputTokens + outputTokens;
+  const inputDetails =
+    obj.input_tokens_details && typeof obj.input_tokens_details === 'object'
+      ? (obj.input_tokens_details as Record<string, unknown>)
+      : null;
+  const outputDetails =
+    obj.output_tokens_details && typeof obj.output_tokens_details === 'object'
+      ? (obj.output_tokens_details as Record<string, unknown>)
+      : null;
+  const cachedInputTokens = toFiniteNumber(inputDetails?.cached_tokens) ?? 0;
+  const reasoningTokens = toFiniteNumber(outputDetails?.reasoning_tokens) ?? 0;
+
+  if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) {
+    return null;
+  }
+
+  return {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+function parseWindowResetIso(
+  headers: Record<string, string>,
+  prefix: 'primary' | 'secondary',
+  nowMs: number,
+): string | null {
+  const resetAtRaw = toFiniteNumber(headers[`x-codex-${prefix}-reset-at`]);
+  if (resetAtRaw !== null && resetAtRaw > 0) {
+    const ms = resetAtRaw > 1e12 ? resetAtRaw : resetAtRaw * 1000;
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  const resetAfterSec = toFiniteNumber(headers[`x-codex-${prefix}-reset-after-seconds`]);
+  if (resetAfterSec !== null && resetAfterSec >= 0) {
+    return new Date(nowMs + resetAfterSec * 1000).toISOString();
+  }
+  return null;
+}
+
+function parseRateLimitWindow(
+  headers: Record<string, string>,
+  prefix: 'primary' | 'secondary',
+  nowMs: number,
+): CodexRateLimitWindow | null {
+  const usedPercent = toFiniteNumber(headers[`x-codex-${prefix}-used-percent`]);
+  const windowMinutes = toFiniteNumber(headers[`x-codex-${prefix}-window-minutes`]);
+  const resetAtIso = parseWindowResetIso(headers, prefix, nowMs);
+  if (usedPercent === null && windowMinutes === null && resetAtIso === null) {
+    return null;
+  }
+  return { usedPercent, windowMinutes, resetAtIso };
+}
+
+export function extractCodexQuotaSnapshot(
+  headers: Headers,
+  model: string | null,
+  nowMs: number = Date.now(),
+): CodexQuotaSnapshot | null {
+  const rawHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower.startsWith('x-codex-')) {
+      rawHeaders[lower] = value.trim();
+    }
+  });
+
+  if (Object.keys(rawHeaders).length === 0) {
+    return null;
+  }
+
+  const primary = parseRateLimitWindow(rawHeaders, 'primary', nowMs);
+  const secondary = parseRateLimitWindow(rawHeaders, 'secondary', nowMs);
+  const planType = rawHeaders['x-codex-plan-type'] ?? null;
+  const activeLimit = rawHeaders['x-codex-active-limit'] ?? null;
+  const creditsBalance = rawHeaders['x-codex-credits-balance'] ?? null;
+  const unlimitedRaw = rawHeaders['x-codex-credits-unlimited'];
+  const creditsUnlimited =
+    unlimitedRaw === 'true' ? true : unlimitedRaw === 'false' ? false : null;
+
+  if (!primary && !secondary && !planType && !activeLimit && !creditsBalance && creditsUnlimited === null) {
+    return null;
+  }
+
+  return {
+    capturedAt: new Date(nowMs).toISOString(),
+    model,
+    planType,
+    activeLimit,
+    primary,
+    secondary,
+    creditsBalance,
+    creditsUnlimited,
+    rawHeaders,
+  };
 }
 
 function extractCompletedPayload(completedEvent: Record<string, unknown>): {
   text: string;
   toolCalls: ResponsesFunctionCall[];
+  usage: TokenUsage | null;
 } {
   const response = completedEvent.response as Record<string, unknown> | undefined;
+  const usage = parseTokenUsage(response?.usage ?? completedEvent.usage);
   const output = response?.output;
   if (!Array.isArray(output)) {
-    return { text: '', toolCalls: [] };
+    return { text: '', toolCalls: [], usage };
   }
 
   const textChunks: string[] = [];
@@ -127,7 +254,7 @@ function extractCompletedPayload(completedEvent: Record<string, unknown>): {
     }
   }
 
-  return { text: textChunks.join(''), toolCalls };
+  return { text: textChunks.join(''), toolCalls, usage };
 }
 
 export async function parseCodexSseResponse(
@@ -140,6 +267,7 @@ export async function parseCodexSseResponse(
   let deltaText = '';
   let completedFallbackText = '';
   let completedFallbackCalls: ResponsesFunctionCall[] = [];
+  let completedUsage: TokenUsage | null = null;
   const callState = new Map<
     string,
     { callId: string; name: string; argumentsJson: string }
@@ -237,6 +365,7 @@ export async function parseCodexSseResponse(
       const fallback = extractCompletedPayload(event);
       completedFallbackText = fallback.text;
       completedFallbackCalls = fallback.toolCalls;
+      completedUsage = fallback.usage;
       return;
     }
 
@@ -276,6 +405,7 @@ export async function parseCodexSseResponse(
   return {
     text: (deltaText || completedFallbackText).trim(),
     toolCalls,
+    usage: completedUsage,
   };
 }
 
@@ -358,7 +488,10 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
   private readonly reasoningEffort: 'none' | 'low' | 'medium' | 'high';
   private readonly requestTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly onUsage: ((entry: GatewayUsageLogInput) => void) | undefined;
+  private readonly onQuotaSnapshot: ((snapshot: CodexQuotaSnapshot) => void) | undefined;
   private cachedModel: { id: string; expiresAt: number } | null = null;
+  private latestQuota: CodexQuotaSnapshot | null = null;
 
   constructor(options: CodexGatewayOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -367,6 +500,8 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
     this.reasoningEffort = options.reasoningEffort ?? 'low';
     this.requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.onUsage = options.onUsage;
+    this.onQuotaSnapshot = options.onQuotaSnapshot;
   }
 
   async healthCheck(): Promise<{ ok: boolean; oauth: boolean; detail?: string }> {
@@ -408,6 +543,8 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
       },
       signal: AbortSignal.timeout(10_000),
     });
+
+    this.captureQuotaHeaders(res.headers, null);
 
     if (res.status === 401 || res.status === 503) {
       throw new GatewayAuthError(`Gateway model lookup rejected (${res.status})`, res.status);
@@ -454,6 +591,7 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
           : null;
 
       const turn = await this.requestResponses({
+        purpose: 'analyze',
         model,
         instructions,
         input: [
@@ -523,6 +661,7 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
   }): Promise<AgentTurnResponse> {
     const model = await this.resolveModel();
     return this.requestResponses({
+      purpose: 'admin_agent',
       model,
       instructions: params.instructions,
       input: params.input,
@@ -531,18 +670,80 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
     });
   }
 
+  async probeUsage(): Promise<GatewayUsageProbeResult> {
+    const health = await this.healthCheck();
+    if (!health.ok || !health.oauth) {
+      return {
+        ok: health.ok,
+        oauth: health.oauth,
+        model: this.preferredModel ?? this.cachedModel?.id ?? null,
+        quota: this.latestQuota,
+        error: health.detail ?? (!health.oauth ? 'OAuth 재로그인이 필요합니다.' : '게이트웨이 연결 실패'),
+      };
+    }
+
+    try {
+      const model = await this.resolveModel();
+      await this.requestResponses({
+        purpose: 'probe',
+        model,
+        reasoningEffort: 'none',
+        instructions: 'Reply with OK.',
+        input: [{ role: 'user', content: 'ping' }],
+      });
+      return {
+        ok: true,
+        oauth: true,
+        model,
+        quota: this.latestQuota,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        oauth: health.oauth,
+        model: this.preferredModel ?? this.cachedModel?.id ?? null,
+        quota: this.latestQuota,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private captureQuotaHeaders(headers: Headers, model: string | null): void {
+    const snapshot = extractCodexQuotaSnapshot(headers, model);
+    if (!snapshot) {
+      return;
+    }
+    this.latestQuota = snapshot;
+    try {
+      this.onQuotaSnapshot?.(snapshot);
+    } catch {
+      return;
+    }
+  }
+
+  private emitUsageLog(entry: GatewayUsageLogInput): void {
+    try {
+      this.onUsage?.(entry);
+    } catch {
+      return;
+    }
+  }
+
   private async requestResponses(params: {
+    readonly purpose: GatewayUsagePurpose;
     readonly model: string;
+    readonly reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
     readonly instructions: string;
     readonly input: readonly ResponsesInputItem[];
     readonly tools?: readonly ResponsesToolDefinition[];
     readonly onTextDelta?: (accumulatedText: string) => void;
   }): Promise<AgentTurnResponse> {
+    const startedAt = Date.now();
     const payload: Record<string, unknown> = {
       model: params.model,
       store: false,
       stream: true,
-      reasoning: { effort: this.reasoningEffort },
+      reasoning: { effort: params.reasoningEffort ?? this.reasoningEffort },
       instructions: params.instructions,
       input: params.input,
     };
@@ -552,34 +753,137 @@ export class CodexGatewayAnalyzer implements LlmAnalyzer, AgentLlmClient {
       payload.tool_choice = 'auto';
     }
 
-    const res = await this.fetchFn(`${this.baseUrl}/v1/responses`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
+      });
+    } catch (err) {
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: 0,
+        ok: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+
+    this.captureQuotaHeaders(res.headers, params.model);
 
     if (res.status === 401 || res.status === 503) {
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: res.status,
+        ok: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: `HTTP ${res.status}`,
+      });
       throw new GatewayAuthError(`Gateway auth/OAuth error (${res.status})`, res.status);
     }
 
     if (res.status === 429 || res.status >= 500) {
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: res.status,
+        ok: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: `HTTP ${res.status}`,
+      });
       throw new GatewayTemporaryError(`Gateway temporary error (${res.status})`, res.status);
     }
 
     if (!res.ok) {
       const errorSnippet = (await res.text()).slice(0, 240);
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: res.status,
+        ok: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: errorSnippet || `HTTP ${res.status}`,
+      });
       throw new Error(`Gateway bad request (${res.status}): ${errorSnippet}`);
     }
 
     if (!res.body) {
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: res.status,
+        ok: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: 'Empty response stream',
+      });
       throw new GatewayTemporaryError('Gateway returned empty response stream');
     }
 
-    return parseCodexSseResponse(res.body, params.onTextDelta);
+    try {
+      const parsed = await parseCodexSseResponse(res.body, params.onTextDelta);
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: res.status,
+        ok: true,
+        inputTokens: parsed.usage?.inputTokens ?? 0,
+        cachedInputTokens: parsed.usage?.cachedInputTokens ?? 0,
+        outputTokens: parsed.usage?.outputTokens ?? 0,
+        reasoningTokens: parsed.usage?.reasoningTokens ?? 0,
+        totalTokens: parsed.usage?.totalTokens ?? 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: null,
+      });
+      return parsed;
+    } catch (err) {
+      this.emitUsageLog({
+        purpose: params.purpose,
+        model: params.model,
+        statusCode: res.status,
+        ok: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        durationMs: Date.now() - startedAt,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
   }
 }

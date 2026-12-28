@@ -11,9 +11,13 @@ import type {
   AnalyzeArticleContext,
   ArticleStatus,
   ChannelHealthResult,
+  CodexQuotaSnapshot,
   DeliveryDiagnostics,
   DispatchState,
   ExtractedArticle,
+  GatewayUsageLogInput,
+  GatewayUsageProbeResult,
+  GatewayUsageSummary,
   NotificationPayload,
   PendingArticleRecord,
   RawFeedItem,
@@ -58,6 +62,7 @@ export interface AgentLlmClient {
     readonly tools: readonly ResponsesToolDefinition[];
     readonly onTextDelta?: (accumulatedText: string) => void;
   }): Promise<AgentTurnResponse>;
+  probeUsage?(): Promise<GatewayUsageProbeResult>;
 }
 
 export interface MemoryStore {
@@ -119,6 +124,7 @@ export interface NewsRepository {
     errorMessage: string,
     dispatchState?: 'failed' | 'queued',
   ): void;
+  expireStaleDeliverableIncidents(maxAgeHours: number, maxAttempts: number): number;
   listDeliverableIncidents(
     limit: number,
     maxAgeHours: number,
@@ -134,6 +140,10 @@ export interface NewsRepository {
   ): void;
   countSentLastHour(): number;
   getDeliveryDiagnostics(recentFailureLimit?: number): DeliveryDiagnostics;
+  recordGatewayUsage(entry: GatewayUsageLogInput): void;
+  saveGatewayQuotaSnapshot(snapshot: CodexQuotaSnapshot): void;
+  getGatewayQuotaSnapshot(): CodexQuotaSnapshot | null;
+  getGatewayUsageSummary(nowMs?: number): GatewayUsageSummary;
   pruneOldBodies(olderThanDays: number): number;
   listSourceStates(): SourceSyncState[];
   getIncidentById(incidentId: number): StoredIncident | null;

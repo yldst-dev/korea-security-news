@@ -3,11 +3,11 @@ import { TelegramDeliveryError } from '../../domain/errors.js';
 import type { Notifier } from '../../domain/ports.js';
 
 const MAX_TELEGRAM_TEXT_LENGTH = 4000;
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_INLINE_RETRY_AFTER_MS = 35_000;
 const DEFAULT_MIN_SEND_INTERVAL_MS = 1100;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1000;
-const MAX_TRANSIENT_RETRIES = 2;
+const MAX_TRANSIENT_RETRIES = 3;
 
 const CHANNEL_WIDE_400_PATTERN =
   /chat not found|need administrator rights|not enough rights|have no rights|chat_write_forbidden|channel_private|group chat was deactivated|bot was blocked|bot was kicked|user is deactivated/i;
@@ -523,7 +523,7 @@ export class TelegramNotifier implements Notifier {
           const waitMs =
             deliveryError.retryAfterMs !== null
               ? deliveryError.retryAfterMs
-              : this.retryBaseDelayMs * (attempt === 0 ? 1 : 3);
+              : this.retryBaseDelayMs * (attempt === 0 ? 1 : attempt === 1 ? 2.5 : 5);
           if (waitMs <= MAX_INLINE_RETRY_AFTER_MS) {
             await sleep(waitMs);
             continue;
@@ -535,16 +535,16 @@ export class TelegramNotifier implements Notifier {
         if (err instanceof TelegramDeliveryError) {
           throw err;
         }
-        const message = this.redactToken(err instanceof Error ? err.message : String(err));
+        const message = this.redactToken(this.describeNetworkError(err));
         if (attempt < MAX_TRANSIENT_RETRIES) {
-          await sleep(this.retryBaseDelayMs * (attempt === 0 ? 1 : 3));
+          await sleep(this.retryBaseDelayMs * (attempt === 0 ? 1 : attempt === 1 ? 2.5 : 5));
           continue;
         }
         throw new TelegramDeliveryError({
           message: `Telegram network/timeout error: ${message}`,
           description: message,
           retryable: true,
-          channelWide: true,
+          channelWide: false,
         });
       }
     }
@@ -555,6 +555,24 @@ export class TelegramNotifier implements Notifier {
       retryable: true,
       channelWide: true,
     });
+  }
+
+  private describeNetworkError(err: unknown): string {
+    if (!(err instanceof Error)) {
+      return String(err);
+    }
+    const cause = (err as Error & { cause?: unknown }).cause;
+    if (cause && typeof cause === 'object') {
+      const code = (cause as { code?: unknown }).code;
+      const causeMsg = (cause as { message?: unknown }).message;
+      const parts = [
+        err.message,
+        typeof code === 'string' && code ? code : null,
+        typeof causeMsg === 'string' && causeMsg && causeMsg !== err.message ? causeMsg : null,
+      ].filter(Boolean);
+      return parts.join(' - ');
+    }
+    return err.message;
   }
 
   private redactToken(text: string): string {

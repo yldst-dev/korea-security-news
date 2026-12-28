@@ -54,6 +54,8 @@ async function main(): Promise<void> {
     preferredModel: config.codexModel,
     reasoningEffort: config.codexReasoningEffort,
     requestTimeoutMs: config.codexRequestTimeoutMs,
+    onUsage: (entry) => repository.recordGatewayUsage(entry),
+    onQuotaSnapshot: (snapshot) => repository.saveGatewayQuotaSnapshot(snapshot),
   });
 
   const syncUseCase = new SyncNewsUseCase({
@@ -79,6 +81,11 @@ async function main(): Promise<void> {
       dryRun: config.dryRun,
     },
   });
+
+  const expiredOnBoot = syncUseCase.expireStaleDeliveries();
+  if (expiredOnBoot > 0) {
+    logger.info('Expired stale deliveries on startup', { expiredCount: expiredOnBoot });
+  }
 
   const adminPoller =
     !config.runOnce && !config.dryRun && config.telegramAdminChatId

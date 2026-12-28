@@ -6,7 +6,10 @@ import type {
 } from '../domain/agent-types.js';
 import type {
   ChannelHealthResult,
+  CodexRateLimitWindow,
   DispatchState,
+  GatewayUsageBucket,
+  GatewayUsageSummary,
   IncidentCategory,
   IncidentRegion,
   SourceConfig,
@@ -31,6 +34,7 @@ const TOOL_LABELS: Record<string, string> = {
   get_recent_incidents: '최근 보안 사건 조회',
   get_incident_detail: '사건 원문·발송 이력 조회',
   get_delivery_diagnostics: '채널 권한 및 발송 오류 진단',
+  get_gateway_usage: 'codex-gateway 한도·토큰 사용량 조회',
   retry_failed_deliveries: '실패·대기 사건 재발송',
   list_sources: '수집 출처 상태 확인',
   publish_incident_to_channel: '공개 채널에 사건 발행',
@@ -111,6 +115,22 @@ const AGENT_TOOLS: readonly ResponsesToolDefinition[] = [
       type: 'object',
       properties: {
         limit: { type: 'integer', minimum: 1, maximum: 25 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'get_gateway_usage',
+    description:
+      'codex-gateway 연결·OAuth 상태, 최신 Codex 계정 한도(x-codex-* 5시간·주간 사용률 및 리셋 시각), 그리고 이 봇의 기간별(1시간/오늘/24시간/7일/전체) 호출·토큰 사용량을 조회합니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        refresh: {
+          type: 'boolean',
+          description: 'true이면 게이트웨이에 경량 프로브를 보내 최신 한도 헤더를 즉시 갱신합니다.',
+        },
       },
       additionalProperties: false,
     },
@@ -231,12 +251,130 @@ function formatCrawlStats(stats: SyncTickStats, scopeLabel: string): string {
   return lines.join('\n');
 }
 
+function formatNumber(value: number): string {
+  return value.toLocaleString('en-US');
+}
+
+function formatWindowDuration(minutes: number | null): string {
+  if (minutes === null || minutes <= 0) {
+    return '한도';
+  }
+  if (minutes % 1440 === 0) {
+    return `${minutes / 1440}일`;
+  }
+  if (minutes % 60 === 0) {
+    return `${minutes / 60}시간`;
+  }
+  return `${minutes}분`;
+}
+
+function formatQuotaWindowLine(label: string, win: CodexRateLimitWindow | null): string | null {
+  if (!win) {
+    return null;
+  }
+  const duration = formatWindowDuration(win.windowMinutes);
+  const used = win.usedPercent !== null ? `사용 ${win.usedPercent}% (잔여 ${Math.max(0, 100 - win.usedPercent)}%)` : '사용률 미제공';
+  const reset = win.resetAtIso ? ` · 리셋 ${formatKstTimestamp(win.resetAtIso)}` : '';
+  return `- ${label}(${duration}): ${used}${reset}`;
+}
+
+function formatUsageBucketLine(label: string, bucket: GatewayUsageBucket): string {
+  const errParts: string[] = [];
+  if (bucket.failed > 0) {
+    errParts.push(`실패 ${bucket.failed}건`);
+  }
+  if (bucket.rateLimited > 0) {
+    errParts.push(`429 ${bucket.rateLimited}건`);
+  }
+  const errSuffix = errParts.length > 0 ? ` (${errParts.join(', ')})` : '';
+  const tokenDetail =
+    bucket.totalTokens > 0
+      ? `총 ${formatNumber(bucket.totalTokens)} tok (입력 ${formatNumber(bucket.inputTokens)}${bucket.cachedInputTokens > 0 ? `/캐시 ${formatNumber(bucket.cachedInputTokens)}` : ''} · 출력 ${formatNumber(bucket.outputTokens)}${bucket.reasoningTokens > 0 ? `/추론 ${formatNumber(bucket.reasoningTokens)}` : ''})`
+      : '토큰 기록 없음';
+  return `- ${label}: ${formatNumber(bucket.requests)}회${errSuffix} | ${tokenDetail}`;
+}
+
+function formatGatewayUsageReport(params: {
+  readonly health: { readonly ok: boolean; readonly oauth: boolean; readonly detail?: string };
+  readonly summary: GatewayUsageSummary;
+  readonly probeError?: string;
+}): string {
+  const { health, summary, probeError } = params;
+  const lines = [
+    '[codex-gateway 사용량 및 한도]',
+    `- 게이트웨이: ${health.ok ? '정상' : `연결 실패${health.detail ? ` (${health.detail})` : ''}`} / OAuth: ${health.oauth ? '정상' : '재로그인 필요'}`,
+  ];
+
+  if (probeError) {
+    lines.push(`- 실시간 한도 갱신 실패: ${probeError}`);
+  }
+
+  lines.push('');
+  if (summary.quota) {
+    const q = summary.quota;
+    const planLabel = q.planType ? `플랜 ${q.planType}` : '플랜 정보 없음';
+    const modelLabel = q.model ? ` · 모델 ${q.model}` : '';
+    lines.push(`[Codex 계정 한도 · ${planLabel}${modelLabel}]`);
+    const primaryLine = formatQuotaWindowLine('단기 창', q.primary);
+    const secondaryLine = formatQuotaWindowLine('주간 창', q.secondary);
+    if (primaryLine) {
+      lines.push(primaryLine);
+    }
+    if (secondaryLine) {
+      lines.push(secondaryLine);
+    }
+    if (q.creditsUnlimited !== null || q.creditsBalance !== null) {
+      const creditText =
+        q.creditsUnlimited === true
+          ? '무제한'
+          : (q.creditsBalance ?? '미제공');
+      lines.push(`- 크레딧: ${creditText}`);
+    }
+    if (q.activeLimit) {
+      lines.push(`- 활성 제한: ${q.activeLimit}`);
+    }
+    lines.push(`- 마지막 측정: ${formatKstTimestamp(q.capturedAt)}`);
+  } else {
+    lines.push(
+      '[Codex 계정 한도]',
+      '- 아직 수집된 한도 헤더(x-codex-*)가 없습니다. `/usage live` 로 즉시 1회 측정할 수 있습니다.',
+    );
+  }
+
+  lines.push(
+    '',
+    '[봇 누적 사용량 (SQLite 기록)]',
+    formatUsageBucketLine('최근 1시간', summary.lastHour),
+    formatUsageBucketLine('오늘(KST)', summary.todayKst),
+    formatUsageBucketLine('최근 24시간', summary.last24Hours),
+    formatUsageBucketLine('최근 7일', summary.last7Days),
+    formatUsageBucketLine('전체 누적', summary.allTime),
+  );
+
+  if (summary.last24Hours.requests > 0) {
+    lines.push(
+      `- 24시간 용도별: 기사 분석 ${summary.byPurpose24h.analyze.requests}회 (${formatNumber(summary.byPurpose24h.analyze.totalTokens)} tok) / 관리자 봇 ${summary.byPurpose24h.admin_agent.requests}회 (${formatNumber(summary.byPurpose24h.admin_agent.totalTokens)} tok)`,
+    );
+  }
+
+  if (summary.byModel24h.length > 0) {
+    const modelText = summary.byModel24h
+      .map((m) => `${m.model} ${m.requests}회(${formatNumber(m.totalTokens)} tok)`)
+      .join(', ');
+    lines.push(`- 24시간 모델별: ${modelText}`);
+  }
+
+  lines.push(`- 마지막 호출: ${formatKstTimestamp(summary.lastCallAt)}`);
+  return lines.join('\n');
+}
+
 function formatHelpText(): string {
   return [
     '[관리자 보안 에이전트 명령어]',
     '/crawl - 전체 출처 지금 즉시 크롤링',
     '/crawl <sourceId> - 지정 출처만 즉시 크롤링',
     '/status - 게이트웨이, Telegram 채널 권한, 대기열, 출처 오류 상태',
+    '/usage [live] - codex-gateway 계정 한도 및 토큰 사용량 조회',
     '/failed - 발송 실패·대기 사건과 구체적 오류 원인 조회',
     '/retry [사건ID] - 실패·대기 사건 즉시 재발송',
     '/recent [개수] - 최근 보안 사건 목록 (기본 5건)',
@@ -248,6 +386,7 @@ function formatHelpText(): string {
     '',
     '자연어로도 지시할 수 있습니다:',
     '- "지금 네이버 뉴스랑 보안뉴스만 크롤링해서 유출 건 정리해줘"',
+    '- "codex gateway 사용량이랑 남은 한도 확인해줘"',
     '- "채널 발송 왜 안 되는지 원인 진단해줘"',
     '- "앞으로 Kubernetes, Spring, 국내 금융권 취약점을 더 중요하게 기억해줘"',
   ].join('\n');
@@ -350,8 +489,32 @@ export class AdminAgentUseCase {
       return formatCrawlStats(stats, '전체 출처');
     }
 
+    if (cmd === '/usage' || cmd === '/quota') {
+      const wantLive = args.some((a) => ['live', 'refresh', 'now', '실시간'].includes(a.toLowerCase()));
+      let probeError: string | undefined;
+
+      if (wantLive && this.agentLlm.probeUsage) {
+        progress?.onStatus('codex-gateway 실시간 한도(x-codex-*)와 토큰 사용량을 측정하고 있습니다...');
+        const probe = await this.agentLlm.probeUsage();
+        if (!probe.ok && probe.error) {
+          probeError = probe.error;
+        }
+      } else {
+        progress?.onStatus('codex-gateway 연결 상태와 누적 사용량을 조회하고 있습니다...');
+      }
+
+      const health = await this.agentLlm.healthCheck();
+      const summary = this.repository.getGatewayUsageSummary();
+      return formatGatewayUsageReport({
+        health,
+        summary,
+        ...(probeError ? { probeError } : {}),
+      });
+    }
+
     if (cmd === '/status') {
       progress?.onStatus('게이트웨이, Telegram 채널 권한, 수집 출처 상태를 확인하고 있습니다...');
+      this.syncNewsUseCase.expireStaleDeliveries();
       const [health, channelHealth] = await Promise.all([
         this.agentLlm.healthCheck(),
         this.notifier.checkChannelHealth
@@ -368,6 +531,8 @@ export class AdminAgentUseCase {
         ? `정상 (${channelHealth.chatTitle ?? channelHealth.chatId})`
         : `오류 (${channelHealth.error ?? '원인 미상'})`;
 
+      const expiredPart = diag.countsByState.expired > 0 ? ` / 만료 ${diag.countsByState.expired}건` : '';
+
       const lines = [
         '[시스템 상태]',
         `- codex-gateway: ${health.ok ? '정상' : '연결 실패'} / OAuth: ${health.oauth ? '정상' : '재로그인 필요'}`,
@@ -375,7 +540,7 @@ export class AdminAgentUseCase {
         `- 크롤러 상태: ${this.syncNewsUseCase.isBusy() ? '수집 진행 중' : '대기 중'}`,
         `- 분석 대기 기사: ${pendingCount}건 / 최근 1시간 발송: ${diag.sentLastHour}건`,
         `- 마지막 정상 발송: ${formatKstTimestamp(diag.lastSuccessfulDeliveryAt)}`,
-        `- 사건 발송 상태: 발송 ${diag.countsByState.sent}건 / 대기 ${diag.countsByState.queued}건 / 실패 ${diag.countsByState.failed}건 / 보류 ${diag.countsByState.held_unverified}건`,
+        `- 사건 발송 상태: 발송 ${diag.countsByState.sent}건 / 대기 ${diag.countsByState.queued}건 / 실패 ${diag.countsByState.failed}건 / 보류 ${diag.countsByState.held_unverified}건${expiredPart}`,
         `- 오류 발생 출처: ${failing.length}개${failing.length > 0 ? ` (${failing.map((f) => `${f.sourceId}:${f.failCount}회${f.lastError ? `/${f.lastError.slice(0, 40)}` : ''}`).join(', ')})` : ''}`,
         `- 메모리 크기: USER.md ${snap.user.length}자 / MEMORY.md ${snap.memory.length}자`,
       ];
@@ -389,15 +554,17 @@ export class AdminAgentUseCase {
 
     if (cmd === '/failed') {
       progress?.onStatus('발송 실패 원인과 채널 상태를 진단하고 있습니다...');
+      this.syncNewsUseCase.expireStaleDeliveries();
       const channelHealth: ChannelHealthResult = this.notifier.checkChannelHealth
         ? await this.notifier.checkChannelHealth()
         : { ok: true, chatId: 'configured' };
       const diag = this.repository.getDeliveryDiagnostics(10);
+      const expiredSuffix = diag.countsByState.expired > 0 ? ` / 만료 제외 ${diag.countsByState.expired}건` : '';
       const lines = [
         '[발송 실패·대기 진단]',
         `- 채널 상태: ${channelHealth.ok ? `정상 (${channelHealth.chatTitle ?? channelHealth.chatId})` : `오류 (${channelHealth.error ?? '원인 미상'})`}`,
         `- 마지막 정상 발송: ${formatKstTimestamp(diag.lastSuccessfulDeliveryAt)}`,
-        `- 실패 ${diag.countsByState.failed}건 / 대기 ${diag.countsByState.queued}건 / 최근 1시간 발송 ${diag.sentLastHour}건`,
+        `- 실패 ${diag.countsByState.failed}건 / 대기 ${diag.countsByState.queued}건 / 최근 1시간 발송 ${diag.sentLastHour}건${expiredSuffix}`,
       ];
 
       if (diag.recentFailures.length === 0) {
@@ -500,6 +667,7 @@ export class AdminAgentUseCase {
       `- 사용 가능한 sourceId 목록: ${sourceIds}`,
       '- 실시간 크롤링, 사건 검색, 원문 상세 확인, 출처 상태 확인, 발송 실패 원인 진단이 필요하면 반드시 제공된 도구를 호출하고 결과를 바탕으로 사실만 답하세요.',
       '- 발송이 안 되거나 실패 기록을 점검할 때는 반드시 get_delivery_diagnostics 도구를 호출해 채널 권한, 마지막 정상 발송 시각, 구체적 Telegram 오류 원인을 확인하세요.',
+      '- codex-gateway 사용량, 남은 한도, 토큰 소비량을 물어보면 반드시 get_gateway_usage 도구를 호출해 최신 한도 헤더와 누적 통계를 확인하세요.',
       '- 관리자가 앞으로의 관심 주제, 추적할 기업·기술 스택, 알림 선호를 말하면 update_user_profile 도구로 USER.md에 저장하고 저장 사실을 알려주세요.',
       '- 계속 추적할 사건이나 운영 메모가 생기면 update_memory 도구로 MEMORY.md에 기록하세요.',
       '- publish_incident_to_channel과 retry_failed_deliveries 도구는 관리자가 공개 채널 발행 또는 재발송을 명시적으로 요청했을 때만 호출하세요.',
@@ -697,12 +865,24 @@ export class AdminAgentUseCase {
     }
 
     if (name === 'get_delivery_diagnostics') {
+      this.syncNewsUseCase.expireStaleDeliveries();
       const limit = typeof args.limit === 'number' ? args.limit : 15;
       const channelHealth: ChannelHealthResult = this.notifier.checkChannelHealth
         ? await this.notifier.checkChannelHealth()
         : { ok: true, chatId: 'configured' };
       const diagnostics = this.repository.getDeliveryDiagnostics(limit);
       return { channelHealth, diagnostics };
+    }
+
+    if (name === 'get_gateway_usage') {
+      const refresh = args.refresh === true;
+      let probe = null;
+      if (refresh && this.agentLlm.probeUsage) {
+        probe = await this.agentLlm.probeUsage();
+      }
+      const health = await this.agentLlm.healthCheck();
+      const summary = this.repository.getGatewayUsageSummary();
+      return { health, probe, summary };
     }
 
     if (name === 'retry_failed_deliveries') {

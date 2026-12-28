@@ -1,4 +1,4 @@
-import type { DeliveryLogRecord } from './entities.js';
+import type { DeliveryLogRecord, TokenUsage } from './entities.js';
 
 export type MemoryFileKey = 'SOUL' | 'USER' | 'MEMORY';
 
@@ -44,6 +44,7 @@ export type ResponsesInputItem =
 export interface AgentTurnResponse {
   readonly text: string;
   readonly toolCalls: readonly ResponsesFunctionCall[];
+  readonly usage?: TokenUsage | null;
 }
 
 export interface AgentProgressSink {

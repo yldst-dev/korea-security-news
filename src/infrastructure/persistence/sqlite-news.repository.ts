@@ -5,10 +5,15 @@ import type { AgentChatMessage, IncidentDetailRecord } from '../../domain/agent-
 import { isWithinFreshnessWindow } from '../../domain/dates.js';
 import type {
   ArticleStatus,
+  CodexQuotaSnapshot,
   DeliveryDiagnostics,
   DeliveryLogRecord,
   DispatchState,
   ExtractedArticle,
+  GatewayUsageBucket,
+  GatewayUsageLogInput,
+  GatewayUsagePurpose,
+  GatewayUsageSummary,
   IncidentCategory,
   IncidentRegion,
   PendingArticleRecord,
@@ -328,6 +333,24 @@ export class SqliteNewsRepository implements NewsRepository {
       );
 
       CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(session_id, id);
+
+      CREATE TABLE IF NOT EXISTS gateway_usage_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        purpose TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        ok INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_gateway_usage_created ON gateway_usage_logs(created_at DESC);
     `);
 
     this.ensureSourceColumns();
@@ -1257,6 +1280,30 @@ export class SqliteNewsRepository implements NewsRepository {
       );
   }
 
+  expireStaleDeliverableIncidents(maxAgeHours: number, maxAttempts: number): number {
+    const cutoff = new Date(Date.now() - maxAgeHours * 3600 * 1000).toISOString();
+    const nowIso = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE incidents
+         SET dispatch_state = 'expired',
+             next_retry_at = NULL,
+             last_delivery_error = CASE
+               WHEN delivery_attempts >= ? THEN COALESCE(NULLIF(last_delivery_error, ''), '자동 재시도 횟수 초과로 만료')
+               ELSE COALESCE(NULLIF(last_delivery_error, ''), '발송 유효 기간 만료')
+             END,
+             last_updated_at = ?
+         WHERE dispatch_state IN ('queued', 'failed')
+           AND telegram_message_id IS NULL
+           AND (
+             COALESCE(source_published_at, first_seen_at) < ?
+             OR delivery_attempts >= ?
+           )`,
+      )
+      .run(maxAttempts, nowIso, cutoff, maxAttempts);
+    return Number(res.changes);
+  }
+
   listDeliverableIncidents(
     limit: number,
     maxAgeHours: number,
@@ -1338,6 +1385,7 @@ export class SqliteNewsRepository implements NewsRepository {
       held_unverified: 0,
       low_severity: 0,
       failed: 0,
+      expired: 0,
     };
 
     const stateRows = this.db
@@ -1405,6 +1453,145 @@ export class SqliteNewsRepository implements NewsRepository {
       sentLastHour: this.countSentLastHour(),
       lastSuccessfulDeliveryAt: lastSentRow?.sent_at ?? null,
       recentFailures,
+    };
+  }
+
+  recordGatewayUsage(entry: GatewayUsageLogInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO gateway_usage_logs (
+           purpose, model, status_code, ok,
+           input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens,
+           duration_ms, error_message, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.purpose,
+        entry.model,
+        entry.statusCode,
+        entry.ok ? 1 : 0,
+        entry.inputTokens,
+        entry.cachedInputTokens,
+        entry.outputTokens,
+        entry.reasoningTokens,
+        entry.totalTokens,
+        entry.durationMs,
+        entry.errorMessage ? entry.errorMessage.slice(0, 300) : null,
+        new Date().toISOString(),
+      );
+  }
+
+  saveGatewayQuotaSnapshot(snapshot: CodexQuotaSnapshot): void {
+    this.setAppState('codex_gateway_quota_snapshot', JSON.stringify(snapshot));
+  }
+
+  getGatewayQuotaSnapshot(): CodexQuotaSnapshot | null {
+    const raw = this.getAppState('codex_gateway_quota_snapshot');
+    if (!raw) {
+      return null;
+    }
+    try {
+      return JSON.parse(raw) as CodexQuotaSnapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  private queryUsageBucket(sinceIso?: string, purpose?: GatewayUsagePurpose): GatewayUsageBucket {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (sinceIso) {
+      clauses.push('created_at >= ?');
+      params.push(sinceIso);
+    }
+    if (purpose) {
+      clauses.push('purpose = ?');
+      params.push(purpose);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS requests,
+           COALESCE(SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END), 0) AS succeeded,
+           COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed,
+           COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0) AS rate_limited,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+           COALESCE(SUM(total_tokens), 0) AS total_tokens
+         FROM gateway_usage_logs
+         ${where}`,
+      )
+      .get(...params) as {
+      requests: number;
+      succeeded: number;
+      failed: number;
+      rate_limited: number;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+      reasoning_tokens: number;
+      total_tokens: number;
+    };
+
+    return {
+      requests: Number(row.requests ?? 0),
+      succeeded: Number(row.succeeded ?? 0),
+      failed: Number(row.failed ?? 0),
+      rateLimited: Number(row.rate_limited ?? 0),
+      inputTokens: Number(row.input_tokens ?? 0),
+      cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+      outputTokens: Number(row.output_tokens ?? 0),
+      reasoningTokens: Number(row.reasoning_tokens ?? 0),
+      totalTokens: Number(row.total_tokens ?? 0),
+    };
+  }
+
+  getGatewayUsageSummary(nowMs: number = Date.now()): GatewayUsageSummary {
+    const hourIso = new Date(nowMs - 3600 * 1000).toISOString();
+    const dayIso = new Date(nowMs - 24 * 3600 * 1000).toISOString();
+    const weekIso = new Date(nowMs - 7 * 86400 * 1000).toISOString();
+    const kstNow = new Date(nowMs + 9 * 3600 * 1000);
+    const todayStartKstUtcMs =
+      Date.UTC(kstNow.getUTCFullYear(), kstNow.getUTCMonth(), kstNow.getUTCDate(), 0, 0, 0) -
+      9 * 3600 * 1000;
+    const todayKstIso = new Date(todayStartKstUtcMs).toISOString();
+
+    const modelRows = this.db
+      .prepare(
+        `SELECT model, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS total_tokens
+         FROM gateway_usage_logs
+         WHERE created_at >= ?
+         GROUP BY model
+         ORDER BY total_tokens DESC, requests DESC
+         LIMIT 5`,
+      )
+      .all(dayIso) as Array<{ model: string; requests: number; total_tokens: number }>;
+
+    const lastRow = this.db
+      .prepare('SELECT created_at FROM gateway_usage_logs ORDER BY id DESC LIMIT 1')
+      .get() as { created_at: string } | undefined;
+
+    return {
+      lastHour: this.queryUsageBucket(hourIso),
+      todayKst: this.queryUsageBucket(todayKstIso),
+      last24Hours: this.queryUsageBucket(dayIso),
+      last7Days: this.queryUsageBucket(weekIso),
+      allTime: this.queryUsageBucket(),
+      byPurpose24h: {
+        analyze: this.queryUsageBucket(dayIso, 'analyze'),
+        admin_agent: this.queryUsageBucket(dayIso, 'admin_agent'),
+        probe: this.queryUsageBucket(dayIso, 'probe'),
+      },
+      byModel24h: modelRows.map((row) => ({
+        model: row.model,
+        requests: Number(row.requests),
+        totalTokens: Number(row.total_tokens),
+      })),
+      lastCallAt: lastRow?.created_at ?? null,
+      quota: this.getGatewayQuotaSnapshot(),
     };
   }
 

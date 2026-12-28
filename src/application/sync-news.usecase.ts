@@ -199,6 +199,14 @@ export class SyncNewsUseCase {
     return this.running;
   }
 
+  expireStaleDeliveries(): number {
+    const maxAgeHours = Math.max(this.options.maxArticleAgeHours, 48);
+    return this.repository.expireStaleDeliverableIncidents(
+      maxAgeHours,
+      MAX_AUTO_DELIVERY_ATTEMPTS,
+    );
+  }
+
   async reportStartupChannelIssue(health: ChannelHealthResult): Promise<void> {
     if (health.ok) {
       return;
@@ -261,6 +269,17 @@ export class SyncNewsUseCase {
             lastError: `사건 #${incidentId} 은(는) 이미 발행되었습니다 (message_id: ${incident.telegramMessageId}).`,
           };
         }
+        if (incident.dispatchState === 'expired') {
+          return {
+            ok: false,
+            channelHealth,
+            attempted: 0,
+            sent: 0,
+            failed: 0,
+            remainingHourlyBudget,
+            lastError: `사건 #${incidentId} 은(는) 발송 유효 기간이 지나 만료되었습니다. 강제 발행이 필요하면 /approve ${incidentId} 를 사용하세요.`,
+          };
+        }
         const payload = this.buildPayloadFromStoredIncident(incident);
         const res = await this.dispatchMessage(payload);
         if (res.ok) {
@@ -296,6 +315,8 @@ export class SyncNewsUseCase {
           lastError: res.errorMessage,
         };
       }
+
+      this.expireStaleDeliveries();
 
       if (remainingHourlyBudget <= 0) {
         return {
@@ -859,6 +880,15 @@ export class SyncNewsUseCase {
                   upgradedSeverity,
                   upgradedVerification,
                 );
+                if (nextState === 'queued' && matched.incident.dispatchState !== 'queued') {
+                  this.repository.updateIncidentDeliveryFailure(
+                    matched.incident.id,
+                    matched.incident.deliveryAttempts,
+                    null,
+                    '심각도·공식 확인 상향으로 발송 대기',
+                    'queued',
+                  );
+                }
                 this.repository.updateArticleStatus(record.id, 'duplicate');
                 duplicatesSkipped += 1;
                 continue;
@@ -951,6 +981,13 @@ export class SyncNewsUseCase {
             }
 
             if (this.repository.countSentLastHour() >= this.options.maxMessagesPerHour) {
+              this.repository.updateIncidentDeliveryFailure(
+                incidentId,
+                0,
+                null,
+                `시간당 발송 한도(${this.options.maxMessagesPerHour}건) 도달로 대기`,
+                'queued',
+              );
               deliveriesQueued += 1;
               continue;
             }
@@ -1026,6 +1063,17 @@ export class SyncNewsUseCase {
       }
     }
 
+    if (
+      (!explicitSourceIds || explicitSourceIds.length === 0) &&
+      !deliveryState.blocked &&
+      this.repository.countSentLastHour() < this.options.maxMessagesPerHour
+    ) {
+      const postDrained = await this.drainDeliverableIncidents(deliveryState, onProgress);
+      messagesSent += postDrained.sent;
+      deliveriesRetried += postDrained.sent;
+      deliveriesFailed += postDrained.failed;
+    }
+
     if (tickNumber > 0 && tickNumber % 288 === 0) {
       this.repository.pruneOldBodies(30);
     }
@@ -1050,6 +1098,11 @@ export class SyncNewsUseCase {
     deliveryState: TickDeliveryState,
     onProgress?: (statusText: string) => void,
   ): Promise<{ sent: number; failed: number }> {
+    const expiredCount = this.expireStaleDeliveries();
+    if (expiredCount > 0) {
+      this.logger.info('Expired stale queued/failed deliveries', { expiredCount });
+    }
+
     const remaining = this.options.maxMessagesPerHour - this.repository.countSentLastHour();
     if (remaining <= 0 || deliveryState.blocked) {
       return { sent: 0, failed: 0 };

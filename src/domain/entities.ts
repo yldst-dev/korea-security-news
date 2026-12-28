@@ -110,7 +110,8 @@ export type DispatchState =
   | 'queued'
   | 'held_unverified'
   | 'low_severity'
-  | 'failed';
+  | 'failed'
+  | 'expired';
 
 export type ArticleStatus =
   | 'pending'
@@ -193,6 +194,84 @@ export interface SourceSyncState {
 export interface PendingArticleRecord {
   readonly id: number;
   readonly article: ExtractedArticle;
+}
+
+export type GatewayUsagePurpose = 'analyze' | 'admin_agent' | 'probe';
+
+export interface TokenUsage {
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface CodexRateLimitWindow {
+  readonly usedPercent: number | null;
+  readonly windowMinutes: number | null;
+  readonly resetAtIso: string | null;
+}
+
+export interface CodexQuotaSnapshot {
+  readonly capturedAt: string;
+  readonly model: string | null;
+  readonly planType: string | null;
+  readonly activeLimit: string | null;
+  readonly primary: CodexRateLimitWindow | null;
+  readonly secondary: CodexRateLimitWindow | null;
+  readonly creditsBalance: string | null;
+  readonly creditsUnlimited: boolean | null;
+  readonly rawHeaders: Readonly<Record<string, string>>;
+}
+
+export interface GatewayUsageLogInput {
+  readonly purpose: GatewayUsagePurpose;
+  readonly model: string;
+  readonly statusCode: number;
+  readonly ok: boolean;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+  readonly durationMs: number;
+  readonly errorMessage: string | null;
+}
+
+export interface GatewayUsageBucket {
+  readonly requests: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly rateLimited: number;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface GatewayUsageSummary {
+  readonly lastHour: GatewayUsageBucket;
+  readonly todayKst: GatewayUsageBucket;
+  readonly last24Hours: GatewayUsageBucket;
+  readonly last7Days: GatewayUsageBucket;
+  readonly allTime: GatewayUsageBucket;
+  readonly byPurpose24h: Readonly<Record<GatewayUsagePurpose, GatewayUsageBucket>>;
+  readonly byModel24h: readonly {
+    readonly model: string;
+    readonly requests: number;
+    readonly totalTokens: number;
+  }[];
+  readonly lastCallAt: string | null;
+  readonly quota: CodexQuotaSnapshot | null;
+}
+
+export interface GatewayUsageProbeResult {
+  readonly ok: boolean;
+  readonly oauth: boolean;
+  readonly model: string | null;
+  readonly quota: CodexQuotaSnapshot | null;
+  readonly error?: string;
 }
 
 export interface NotificationPayload {

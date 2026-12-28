@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import type { ExtractedArticle } from '../src/domain/entities.js';
+import { AdminAgentUseCase } from '../src/application/admin-agent.usecase.js';
+import { SyncNewsUseCase } from '../src/application/sync-news.usecase.js';
+import type { ExtractedArticle, SourceConfig } from '../src/domain/entities.js';
 import { GatewayAuthError } from '../src/domain/errors.js';
 import {
   CodexGatewayAnalyzer,
+  extractCodexQuotaSnapshot,
   parseCodexSseStream,
 } from '../src/infrastructure/llm/codex-gateway.analyzer.js';
+import { FileMemoryStore } from '../src/infrastructure/memory/file-memory.store.js';
+import { SqliteNewsRepository } from '../src/infrastructure/persistence/sqlite-news.repository.js';
 
 function makeStream(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -237,4 +245,145 @@ test('CodexGatewayAnalyzer includes compact recent SQLite incidents and returns 
   assert.match(sentPrompt, /#12 \| 딜로이트 미국 법인 급여자료 침해/);
   assert.equal(result.duplicateOfIncidentId, 12);
   assert.equal(result.summaryLines[0], '딜로이트 미국 법인 급여정보 침해 관련 중복 보도입니다.');
+});
+
+test('CodexGatewayAnalyzer records token usage & x-codex quota headers and /usage reports them', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'ksn-usage-'));
+  const repo = new SqliteNewsRepository(':memory:');
+  const memoryStore = new FileMemoryStore(tempDir);
+  let probeCalls = 0;
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.endsWith('/health')) {
+      return new Response(JSON.stringify({ status: 'ok', oauth: true }), { status: 200 });
+    }
+    if (url.endsWith('/v1/responses')) {
+      const reqBody = JSON.parse(String(init?.body)) as { input?: Array<{ content?: string }> };
+      const isPing = reqBody.input?.[0]?.content === 'ping';
+      if (isPing) {
+        probeCalls += 1;
+      }
+      const completedEvent = {
+        type: 'response.completed',
+        response: {
+          output: [
+            {
+              content: [
+                {
+                  type: 'output_text',
+                  text: isPing
+                    ? 'OK'
+                    : JSON.stringify({
+                        isSecurityIncident: true,
+                        region: 'KR',
+                        category: '랜섬웨어',
+                        severity: 8,
+                        verification: 'unverified',
+                        headline: 'LockBit 한국 기업 공격 주장',
+                        summary: 'LockBit 조직이 한국 기업 공격을 주장했습니다.',
+                        cves: [],
+                        tags: ['랜섬웨어'],
+                      }),
+                },
+              ],
+            },
+          ],
+          usage: {
+            input_tokens: isPing ? 20 : 1200,
+            output_tokens: isPing ? 5 : 180,
+            total_tokens: isPing ? 25 : 1380,
+            input_tokens_details: { cached_tokens: isPing ? 0 : 400 },
+            output_tokens_details: { reasoning_tokens: isPing ? 0 : 60 },
+          },
+        },
+      };
+      const sseBody = `data: ${JSON.stringify(completedEvent)}\n\n`;
+      return new Response(makeStream([sseBody]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream',
+          'x-codex-plan-type': 'plus',
+          'x-codex-primary-used-percent': isPing ? '18' : '15',
+          'x-codex-primary-window-minutes': '300',
+          'x-codex-primary-reset-after-seconds': '7200',
+          'x-codex-secondary-used-percent': '42',
+          'x-codex-secondary-window-minutes': '10080',
+          'x-codex-secondary-reset-after-seconds': '172800',
+        },
+      });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const analyzer = new CodexGatewayAnalyzer({
+    baseUrl: 'http://192.168.0.10:8080',
+    apiKey: 'cg_vm_key',
+    preferredModel: 'gpt-5.4-codex',
+    fetchFn: fakeFetch,
+    onUsage: (entry) => repo.recordGatewayUsage(entry),
+    onQuotaSnapshot: (snapshot) => repo.saveGatewayQuotaSnapshot(snapshot),
+  });
+
+  const sampleSource: SourceConfig = {
+    id: 'boannews-rss',
+    name: '보안뉴스',
+    kind: 'rss',
+    tier: 'press',
+    region: 'KR',
+    url: 'https://www.boannews.com/rss/allArticle.xml',
+    pollEveryTicks: 1,
+    keywordFilterRequired: false,
+    fetchBody: false,
+  };
+
+  const syncUseCase = new SyncNewsUseCase({
+    repository: repo,
+    fetchers: [],
+    bodyExtractor: { extract: async (i) => ({ canonicalUrl: i.url, title: i.title, body: i.snippet }) },
+    llmAnalyzer: analyzer,
+    notifier: { publishIncident: async () => ({ messageId: 1 }), sendOperationalAlert: async () => {} },
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    options: { sources: [sampleSource] },
+  });
+
+  const adminAgent = new AdminAgentUseCase({
+    repository: repo,
+    syncNewsUseCase: syncUseCase,
+    agentLlm: analyzer,
+    memoryStore,
+    notifier: { publishIncident: async () => ({ messageId: 1 }), sendOperationalAlert: async () => {} },
+    sources: [sampleSource],
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+  });
+
+  try {
+    const snapCheck = extractCodexQuotaSnapshot(
+      new Headers({
+        'x-codex-plan-type': 'pro',
+        'x-codex-primary-used-percent': '25',
+        'x-codex-primary-window-minutes': '300',
+      }),
+      'gpt-5.4-codex',
+    );
+    assert.equal(snapCheck?.planType, 'pro');
+    assert.equal(snapCheck?.primary?.usedPercent, 25);
+
+    await analyzer.analyze(sampleArticle);
+
+    const report = await adminAgent.handleMessage('admin:1', '/usage');
+    assert.match(report, /플랜 plus/);
+    assert.match(report, /단기 창\(5시간\): 사용 15% \(잔여 85%\)/);
+    assert.match(report, /주간 창\(7일\): 사용 42% \(잔여 58%\)/);
+    assert.match(report, /1,380 tok/);
+    assert.match(report, /기사 분석 1회/);
+
+    const liveReport = await adminAgent.handleMessage('admin:1', '/usage live');
+    assert.equal(probeCalls, 1);
+    assert.match(liveReport, /사용 18% \(잔여 82%\)/);
+    assert.match(liveReport, /1,405 tok/);
+  } finally {
+    repo.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
